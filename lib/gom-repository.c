@@ -127,27 +127,6 @@ _gom_repository_precompute (GomRepository *self)
 }
 
 static DexFuture *
-gom_repository_bind_cursor_cb (DexFuture *completed,
-                               gpointer   user_data)
-{
-  GomRepository *self = user_data;
-  const GValue *value;
-  GomCursor *cursor;
-
-  g_assert (DEX_IS_FUTURE (completed));
-  g_assert (GOM_IS_REPOSITORY (self));
-
-  value = dex_future_get_value (completed, NULL);
-  g_assert (value != NULL);
-  g_assert (G_VALUE_HOLDS (value, GOM_TYPE_CURSOR));
-
-  cursor = g_value_get_object (value);
-  _gom_cursor_set_repository (cursor, self);
-
-  return dex_future_new_take_object (g_object_ref (cursor));
-}
-
-static DexFuture *
 gom_repository_exhaust_cursor_to_list_cb (DexFuture *completed,
                                           gpointer   user_data)
 {
@@ -975,10 +954,7 @@ gom_repository_query (GomRepository *self,
   if (_gom_query_get_with_count (query))
     flags |= GOM_CURSOR_FLAGS_COUNT_ROWS;
 
-  return dex_future_then (_gom_driver_query (self->driver, self, query, flags),
-                          gom_repository_bind_cursor_cb,
-                          g_object_ref (self),
-                          g_object_unref);
+  return _gom_driver_query (self->driver, self, query, flags);
 }
 
 /**

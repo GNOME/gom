@@ -301,14 +301,14 @@ static DexFuture *gom_sqlite_driver_migrate_cb                     (DexFuture   
                                                                     gpointer                           user_data);
 static DexFuture *gom_sqlite_driver_execute_sql_cb                 (DexFuture                         *completed,
                                                                     gpointer                           user_data);
-static DexFuture *gom_sqlite_driver_rekey_cb                        (DexFuture                        *completed,
+static DexFuture *gom_sqlite_driver_rekey_cb                       (DexFuture                         *completed,
                                                                     gpointer                           user_data);
-static DexFuture *gom_sqlite_driver_rekey_thread                    (gpointer                          user_data);
-static void       gom_sqlite_rekey_task_free                        (gpointer                          data);
-static gboolean   gom_sqlite_driver_verify_sqlite_access            (sqlite3                          *db,
-                                                                     GError                          **error);
-static gboolean   gom_sqlite_driver_verify_integrity                (sqlite3                          *db,
-                                                                     GError                          **error);
+static DexFuture *gom_sqlite_driver_rekey_thread                   (gpointer                           user_data);
+static void       gom_sqlite_rekey_task_free                       (gpointer                           data);
+static gboolean   gom_sqlite_driver_verify_sqlite_access           (sqlite3                           *db,
+                                                                    GError                           **error);
+static gboolean   gom_sqlite_driver_verify_integrity               (sqlite3                           *db,
+                                                                    GError                           **error);
 
 static GomSqliteBinding *
 gom_sqlite_binding_new (const GValue *value)
@@ -4078,6 +4078,9 @@ gom_sqlite_driver_query_cb (DexFuture *completed,
                             gpointer   user_data)
 {
   GomSqliteQueryRequest *request = user_data;
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomQuery) query = NULL;
+  g_autoptr(GError) error = NULL;
   const GValue *value;
   GomSqliteLease *lease;
   GomSqliteLeaseState *lease_state;
@@ -4086,16 +4089,20 @@ gom_sqlite_driver_query_cb (DexFuture *completed,
   g_assert (request != NULL);
   g_assert (GOM_IS_QUERY (request->query));
 
-  value = dex_future_get_value (completed, NULL);
-  g_assert (value != NULL);
+  repository = g_steal_pointer (&request->repository);
+  query = g_steal_pointer (&request->query);
+
+  if (!(value = dex_future_get_value (completed, &error)))
+    return dex_future_new_for_error (g_steal_pointer (&error));
+
   g_assert (G_VALUE_HOLDS (value, GOM_TYPE_SQLITE_LEASE));
 
   lease = g_value_get_object (value);
   lease_state = gom_sqlite_lease_ref_state (lease);
   {
     DexFuture *future = gom_sqlite_driver_query_on_lease (lease_state,
-                                                          request->repository,
-                                                          request->query,
+                                                          repository,
+                                                          query,
                                                           request->flags,
                                                           FALSE);
 
@@ -4123,10 +4130,10 @@ gom_sqlite_driver_query (GomDriver      *driver,
   request->repository = g_object_ref (repository);
   request->flags = flags;
 
-  return dex_future_then (gom_sqlite_pool_acquire (self->pool),
-                          gom_sqlite_driver_query_cb,
-                          request,
-                          gom_sqlite_query_request_free);
+  return dex_future_finally (gom_sqlite_pool_acquire (self->pool),
+                             gom_sqlite_driver_query_cb,
+                             request,
+                             gom_sqlite_query_request_free);
 }
 
 static DexFuture *
