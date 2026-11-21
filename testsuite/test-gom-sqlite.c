@@ -3855,6 +3855,106 @@ test_sqlite_session_rekey_identity_map (void)
 }
 
 static void
+test_sqlite_read_only_rollback_journal (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GomDriver) driver = NULL;
+  g_autofree char *uri = NULL;
+  g_autoptr(GError) error = NULL;
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+
+  g_assert_true (test_sqlite_context_init (&context, "gom-sqlite-test-XXXXXX", &error));
+  g_assert_no_error (error);
+  test_sqlite_open (context.db_path, &db);
+  test_sqlite_exec_ok (db, "CREATE TABLE items (id INTEGER PRIMARY KEY)");
+  test_sqlite_close (db);
+
+  uri = g_strconcat (context.db_uri, "?mode=ro", NULL);
+  driver = gom_driver_open (uri, &error);
+  g_assert_no_error (error);
+  g_assert_cmpuint (dex_await_uint (gom_driver_query_version (driver), &error), ==, 0);
+  g_assert_no_error (error);
+
+  test_sqlite_open (context.db_path, &db);
+  g_assert_cmpint (sqlite3_prepare_v2 (db, "PRAGMA journal_mode", -1, &stmt, NULL), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (stmt), ==, SQLITE_ROW);
+  g_assert_cmpstr ((const char *)sqlite3_column_text (stmt, 0), ==, "delete");
+  sqlite3_finalize (stmt);
+  test_sqlite_close (db);
+}
+
+static void
+test_sqlite_session_read_only_snapshot (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GomRegistry) registry = NULL;
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomRepository) reader = NULL;
+  g_autoptr(GomDriver) driver = NULL;
+  g_autoptr(GomSession) session = NULL;
+  g_autoptr(GomQueryBuilder) builder = gom_query_builder_new ();
+  g_autoptr(GomQuery) query = NULL;
+  g_autofree char *uri = NULL;
+  g_autoptr(GError) error = NULL;
+  sqlite3 *db = NULL;
+
+  g_assert_true (test_sqlite_context_init (&context, "gom-sqlite-test-XXXXXX", &error));
+  g_assert_no_error (error);
+  test_sqlite_open (context.db_path, &db);
+  test_sqlite_exec_ok (db,
+                      "CREATE TABLE entity_items (id INTEGER PRIMARY KEY, name TEXT, payload BLOB)");
+  test_sqlite_exec_ok (db, "INSERT INTO entity_items (name) VALUES ('original')");
+  test_sqlite_close (db);
+
+  registry = test_sqlite_create_registry ();
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+  uri = g_strconcat (context.db_uri, "?mode=ro", NULL);
+  driver = gom_driver_open (uri, &error);
+  g_assert_no_error (error);
+  reader = dex_await_object (gom_repository_new (driver, registry, NULL), &error);
+  g_assert_no_error (error);
+
+  gom_query_builder_set_target_entity_type (builder, test_crud_item_get_type ());
+  query = gom_query_builder_build (builder, &error);
+  g_assert_no_error (error);
+
+  test_sqlite_open (context.db_path, &db);
+  test_sqlite_exec_ok (db, "BEGIN IMMEDIATE");
+  session = dex_await_object (gom_repository_begin_session (reader), &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (session);
+
+  for (guint i = 0; i < 2; i++)
+    {
+      g_autoptr(GomCursor) cursor = NULL;
+
+      cursor = dex_await_object (gom_session_query (session, query), &error);
+      g_assert_no_error (error);
+      g_assert_true (dex_await_boolean (gom_cursor_next (cursor), &error));
+      g_assert_no_error (error);
+      g_assert_cmpstr (gom_cursor_get_column_string (cursor, 1), ==, "original");
+      g_assert_false (dex_await_boolean (gom_cursor_next (cursor), &error));
+      g_assert_no_error (error);
+      g_assert_true (dex_await (gom_cursor_close (cursor), &error));
+      g_assert_no_error (error);
+
+      if (i == 0)
+        {
+          test_sqlite_exec_ok (db, "INSERT INTO entity_items (name) VALUES ('new')");
+          test_sqlite_exec_ok (db, "COMMIT");
+        }
+    }
+
+  g_assert_true (dex_await (gom_session_commit (session), &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (dex_await_int64 (gom_repository_count (reader, query), &error), ==, 2);
+  g_assert_no_error (error);
+  test_sqlite_close (db);
+}
+
+static void
 test_sqlite_session_flush_multiple_entities (void)
 {
   g_auto(TestSqliteContext) context = { 0 };
@@ -5993,6 +6093,8 @@ main (int   argc,
   _g_test_add_func ("/Gom/Sqlite/session-identity-map", test_sqlite_session_identity_map);
   _g_test_add_func ("/Gom/Sqlite/session-rekey-identity-map", test_sqlite_session_rekey_identity_map);
   _g_test_add_func ("/Gom/Sqlite/session-find-one", test_sqlite_session_find_one);
+  _g_test_add_func ("/Gom/Sqlite/read-only-rollback-journal", test_sqlite_read_only_rollback_journal);
+  _g_test_add_func ("/Gom/Sqlite/session-read-only-snapshot", test_sqlite_session_read_only_snapshot);
   _g_test_add_func ("/Gom/Sqlite/session-flush-multiple-entities", test_sqlite_session_flush_multiple_entities);
   _g_test_add_func ("/Gom/Sqlite/session-persist-flush-commit", test_sqlite_session_persist_flush_commit);
   _g_test_add_func ("/Gom/Sqlite/cursor-snapshot", test_sqlite_cursor_snapshot);

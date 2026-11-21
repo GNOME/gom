@@ -111,7 +111,8 @@ gom_sqlite_connection_configure (sqlite3     *db,
       return FALSE;
     }
 
-  if (!gom_sqlite_driver_exec_sql (db,
+  if (!sqlite3_db_readonly (db, "main") &&
+      !gom_sqlite_driver_exec_sql (db,
                                    "PRAGMA journal_mode = WAL",
                                    "configure SQLite WAL mode",
                                    error))
