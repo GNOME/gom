@@ -62,6 +62,7 @@ typedef struct
 {
   gatomicrefcount  ref_count;
   GomPgsqlSession *session;
+  gboolean         inserting;
 } GomPgsqlSessionFlushState;
 
 static void       gom_pgsql_session_finalize                  (GObject                   *object);
@@ -330,6 +331,7 @@ gom_pgsql_session_accept_entity_changes (GomSession *session,
     {
       g_queue_unlink (&self->dirty_entities, _gom_entity_get_dirty_link (entity));
       _gom_entity_set_dirty (entity, FALSE);
+      g_object_unref (entity);
     }
 
   _gom_entity_apply_delta (entity, delta, _gom_entity_change_state_is_complete (entity));
@@ -573,7 +575,7 @@ gom_pgsql_session_flush_step_cb (DexFuture *completed,
   if (!(value = dex_future_get_value (completed, &error)))
     return dex_future_new_for_error (g_steal_pointer (&error));
 
-  if (!g_queue_is_empty (&state->session->pending_entities))
+  if (state->inserting)
     {
       if (!(entity = g_queue_peek_head (&state->session->pending_entities)))
         return dex_future_new_true ();
@@ -584,18 +586,7 @@ gom_pgsql_session_flush_step_cb (DexFuture *completed,
       return gom_pgsql_session_flush_next (state);
     }
 
-  if (!g_queue_is_empty (&state->session->dirty_entities))
-    {
-      if (!(entity = g_queue_peek_head (&state->session->dirty_entities)))
-        return dex_future_new_true ();
-
-      g_queue_unlink (&state->session->dirty_entities, _gom_entity_get_dirty_link (entity));
-      _gom_entity_set_dirty (entity, FALSE);
-      g_object_unref (entity);
-      return gom_pgsql_session_flush_next (state);
-    }
-
-  return dex_future_new_true ();
+  return gom_pgsql_session_flush_next (state);
 }
 
 static DexFuture *
@@ -611,6 +602,8 @@ gom_pgsql_session_flush_next (GomPgsqlSessionFlushState *state)
       if (!(entity = g_queue_peek_head (&state->session->pending_entities)))
         return dex_future_new_true ();
 
+      state->inserting = TRUE;
+
       return dex_future_then (gom_entity_insert (entity),
                               gom_pgsql_session_flush_step_cb,
                               gom_pgsql_session_flush_state_ref (state),
@@ -621,6 +614,8 @@ gom_pgsql_session_flush_next (GomPgsqlSessionFlushState *state)
     {
       if (!(entity = g_queue_peek_head (&state->session->dirty_entities)))
         return dex_future_new_true ();
+
+      state->inserting = FALSE;
 
       return dex_future_then (gom_entity_update (entity),
                               gom_pgsql_session_flush_step_cb,
@@ -644,6 +639,7 @@ gom_pgsql_session_flush_complete_cb (DexFuture *completed,
 
   value = dex_future_get_value (completed, &error);
   state->session->flushing = FALSE;
+  g_clear_object (&state->session);
   if (value == NULL)
     return dex_future_new_for_error (g_steal_pointer (&error));
 
@@ -738,10 +734,10 @@ gom_pgsql_session_flush (GomSession *session)
   g_atomic_ref_count_init (&state->ref_count);
   state->session = g_object_ref (self);
 
-  return dex_future_then (gom_pgsql_session_flush_next (state),
-                          gom_pgsql_session_flush_complete_cb,
-                          state,
-                          (GDestroyNotify)gom_pgsql_session_flush_state_unref);
+  return dex_future_finally (gom_pgsql_session_flush_next (state),
+                             gom_pgsql_session_flush_complete_cb,
+                             state,
+                             (GDestroyNotify)gom_pgsql_session_flush_state_unref);
 }
 
 static DexFuture *

@@ -3855,6 +3855,78 @@ test_sqlite_session_rekey_identity_map (void)
 }
 
 static void
+test_sqlite_session_flush_multiple_entities (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GomRegistry) registry = NULL;
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomSession) session = NULL;
+  g_autoptr(GomEntity) first = NULL;
+  g_autoptr(GomEntity) second = NULL;
+  g_autoptr(GomEntity) third = NULL;
+  g_autoptr(GError) error = NULL;
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+
+  g_assert_true (test_sqlite_context_init (&context, "gom-sqlite-test-XXXXXX", &error));
+  g_assert_no_error (error);
+  test_sqlite_open (context.db_path, &db);
+  test_sqlite_exec_ok (db,
+                       "CREATE TABLE entity_items (id INTEGER PRIMARY KEY, name TEXT, payload BLOB)");
+  test_sqlite_close (db);
+  db = NULL;
+
+  registry = test_sqlite_create_registry ();
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+  session = dex_await_object (gom_repository_begin_session (repository), &error);
+  g_assert_no_error (error);
+
+  first = g_object_new (test_crud_item_get_type (),
+                        "name", "original",
+                        NULL);
+  second = g_object_new (test_crud_item_get_type (),
+                         "name", "original",
+                         NULL);
+  third = g_object_new (test_crud_item_get_type (),
+                        "name", "inserted",
+                        NULL);
+
+  g_assert_true (dex_await (gom_session_persist (session, first), &error));
+  g_assert_no_error (error);
+  g_assert_true (dex_await (gom_session_persist (session, second), &error));
+  g_assert_no_error (error);
+
+  g_assert_true (dex_await (gom_session_flush (session), &error));
+  g_assert_no_error (error);
+
+  g_object_set (first,
+                "name", "updated",
+                NULL);
+  g_object_set (second,
+                "name", "updated",
+                NULL);
+  g_assert_true (dex_await (gom_session_persist (session, third), &error));
+  g_assert_no_error (error);
+
+  g_assert_true (dex_await (gom_session_commit (session), &error));
+  g_assert_no_error (error);
+
+  test_sqlite_open (context.db_path, &db);
+  g_assert_cmpint (sqlite3_prepare_v2 (db, "SELECT name FROM entity_items ORDER BY id",
+                                     -1, &stmt, NULL), ==, SQLITE_OK);
+  for (guint i = 0; i < 3; i++)
+    {
+      g_assert_cmpint (sqlite3_step (stmt), ==, SQLITE_ROW);
+      g_assert_cmpstr ((const char *)sqlite3_column_text (stmt, 0), ==,
+                      i < 2 ? "updated" : "inserted");
+    }
+  g_assert_cmpint (sqlite3_step (stmt), ==, SQLITE_DONE);
+  sqlite3_finalize (stmt);
+  test_sqlite_close (db);
+}
+
+static void
 test_sqlite_session_persist_flush_commit (void)
 {
   g_auto(TestSqliteContext) context = { 0 };
@@ -5921,6 +5993,7 @@ main (int   argc,
   _g_test_add_func ("/Gom/Sqlite/session-identity-map", test_sqlite_session_identity_map);
   _g_test_add_func ("/Gom/Sqlite/session-rekey-identity-map", test_sqlite_session_rekey_identity_map);
   _g_test_add_func ("/Gom/Sqlite/session-find-one", test_sqlite_session_find_one);
+  _g_test_add_func ("/Gom/Sqlite/session-flush-multiple-entities", test_sqlite_session_flush_multiple_entities);
   _g_test_add_func ("/Gom/Sqlite/session-persist-flush-commit", test_sqlite_session_persist_flush_commit);
   _g_test_add_func ("/Gom/Sqlite/cursor-snapshot", test_sqlite_cursor_snapshot);
   _g_test_add_func ("/Gom/Sqlite/repository-describe-relation", test_sqlite_repository_describe_relation);

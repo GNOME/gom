@@ -561,6 +561,72 @@ test_pgsql_repository_migrate_v1_to_v2_preserves_data (void)
 }
 
 static void
+test_pgsql_session_flush_multiple_entities (void)
+{
+  const char *uri = test_pgsql_require_uri ();
+  g_autoptr(GomRegistry) registry = NULL;
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomSession) session = NULL;
+  g_autoptr(GomEntity) first = NULL;
+  g_autoptr(GomEntity) second = NULL;
+  g_autoptr(GomEntity) third = NULL;
+  g_autoptr(GError) error = NULL;
+
+  if (uri == NULL)
+    return;
+
+  registry = test_pgsql_create_registry ();
+  test_pgsql_cleanup (uri);
+  test_pgsql_exec_sql (uri,
+                       "CREATE TABLE pgsql_items (id bigserial PRIMARY KEY, name text, tag text)");
+  test_pgsql_exec_sql (uri, "CREATE TABLE gom_schema_version (version integer NOT NULL)");
+  test_pgsql_exec_sql (uri, "INSERT INTO gom_schema_version (version) VALUES (2)");
+
+  repository = test_pgsql_create_repository (uri, registry, &error);
+  g_assert_no_error (error);
+  session = dex_await_object (gom_repository_begin_session (repository), &error);
+  g_assert_no_error (error);
+
+  first = g_object_new (test_pgsql_item_get_type (),
+                        "name", "original",
+                        NULL);
+  second = g_object_new (test_pgsql_item_get_type (),
+                         "name", "original",
+                         NULL);
+  third = g_object_new (test_pgsql_item_get_type (),
+                        "name", "inserted",
+                        NULL);
+
+  g_assert_true (dex_await (gom_session_persist (session, first), &error));
+  g_assert_no_error (error);
+  g_assert_true (dex_await (gom_session_persist (session, second), &error));
+  g_assert_no_error (error);
+
+  g_assert_true (dex_await (gom_session_flush (session), &error));
+  g_assert_no_error (error);
+
+  g_object_set (first,
+                "name", "updated",
+                NULL);
+  g_object_set (second,
+                "name", "updated",
+                NULL);
+  g_assert_true (dex_await (gom_session_persist (session, third), &error));
+  g_assert_no_error (error);
+
+  g_assert_true (dex_await (gom_session_commit (session), &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (test_pgsql_query_scalar_int64 (uri,
+                   "SELECT count(*) FROM pgsql_items WHERE name = 'updated'"), ==, 2);
+  g_assert_cmpint (test_pgsql_query_scalar_int64 (uri,
+                   "SELECT count(*) FROM pgsql_items WHERE name = 'inserted'"), ==, 1);
+
+  g_clear_object (&session);
+  g_clear_object (&repository);
+  test_pgsql_cleanup (uri);
+}
+
+static void
 test_pgsql_session_persist_flush_commit_and_search (void)
 {
   const char *uri = test_pgsql_require_uri ();
@@ -864,6 +930,7 @@ main (int   argc,
   _g_test_add_func ("/Gom/Pgsql/repository-count", test_pgsql_repository_count);
   _g_test_add_func ("/Gom/Pgsql/repository-mutate-limits-and-update-results", test_pgsql_repository_mutate_limits_and_update_results);
   _g_test_add_func ("/Gom/Pgsql/repository-multi-insert-is-atomic", test_pgsql_repository_multi_insert_is_atomic);
+  _g_test_add_func ("/Gom/Pgsql/session-flush-multiple-entities", test_pgsql_session_flush_multiple_entities);
   _g_test_add_func ("/Gom/Pgsql/session-persist-flush-commit-and-search", test_pgsql_session_persist_flush_commit_and_search);
   return g_test_run ();
 }
