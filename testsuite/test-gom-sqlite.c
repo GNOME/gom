@@ -3327,6 +3327,69 @@ test_sqlite_repository_mutate_invalid_entity_field (void)
 }
 
 static void
+test_sqlite_cursor_materialize_after_close (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomRegistry) registry = NULL;
+  g_autoptr(GomQueryBuilder) builder = NULL;
+  g_autoptr(GomQuery) query = NULL;
+  g_autoptr(GomCursor) cursor = NULL;
+  g_autoptr(GomEntity) entity = NULL;
+  g_autoptr(GError) error = NULL;
+  sqlite3 *db = NULL;
+
+  g_assert_true (test_sqlite_context_init (&context, "gom-sqlite-test-XXXXXX", &error));
+  g_assert_no_error (error);
+  test_sqlite_open (context.db_path, &db);
+  test_sqlite_exec_ok (db,
+                       "CREATE TABLE items ("
+                       "  id INTEGER PRIMARY KEY, "
+                       "  name TEXT NOT NULL"
+                       ");"
+                       "INSERT INTO items (name) VALUES ('alpha')");
+  test_sqlite_close (db);
+
+  registry = test_sqlite_create_registry ();
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+  g_assert_true (GOM_IS_REPOSITORY (repository));
+
+  builder = gom_query_builder_new ();
+  gom_query_builder_set_target_entity_type (builder, test_insert_item_get_type ());
+  query = gom_query_builder_build (builder, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (query);
+
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+  g_assert_true (GOM_IS_CURSOR (cursor));
+  g_assert_true (dex_await_boolean (gom_cursor_next (cursor), &error));
+  g_assert_no_error (error);
+
+  entity = gom_cursor_materialize (cursor, &error);
+  g_assert_no_error (error);
+  g_assert_true (GOM_IS_ENTITY (entity));
+
+  g_assert_true (dex_await (gom_cursor_close (cursor), &error));
+  g_assert_no_error (error);
+  g_assert_null (gom_cursor_materialize (cursor, &error));
+  g_assert_no_error (error);
+
+  g_clear_object (&cursor);
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+  g_assert_true (GOM_IS_CURSOR (cursor));
+  g_assert_true (dex_await_boolean (gom_cursor_next (cursor), &error));
+  g_assert_no_error (error);
+
+  g_assert_true (dex_await (gom_cursor_exhaust (cursor), &error));
+  g_assert_no_error (error);
+  g_assert_null (gom_cursor_materialize (cursor, &error));
+  g_assert_no_error (error);
+}
+
+static void
 test_sqlite_cursor_materialize (void)
 {
   g_auto(TestSqliteContext) context = { 0 };
@@ -6090,6 +6153,7 @@ main (int   argc,
   _g_test_add_func ("/Gom/Sqlite/entity-default-identity-override", test_sqlite_entity_default_identity_override);
   _g_test_add_func ("/Gom/Sqlite/entity-insert-unsupported-property-transform", test_sqlite_entity_insert_unsupported_property_transform);
   _g_test_add_func ("/Gom/Sqlite/cursor-materialize", test_sqlite_cursor_materialize);
+  _g_test_add_func ("/Gom/Sqlite/cursor-materialize-after-close", test_sqlite_cursor_materialize_after_close);
   _g_test_add_func ("/Gom/Sqlite/session-identity-map", test_sqlite_session_identity_map);
   _g_test_add_func ("/Gom/Sqlite/session-rekey-identity-map", test_sqlite_session_rekey_identity_map);
   _g_test_add_func ("/Gom/Sqlite/session-find-one", test_sqlite_session_find_one);

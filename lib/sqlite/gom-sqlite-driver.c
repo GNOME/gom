@@ -829,7 +829,7 @@ gom_sqlite_driver_rekey_cb (DexFuture *completed,
 }
 
 static DexFuture *
-gom_sqlite_driver_rekey_thread (gpointer user_data)
+gom_sqlite_driver_rekey_exclusive_thread (gpointer user_data)
 {
   GomSqliteRekeyTask *task = user_data;
   g_autoptr(GError) error = NULL;
@@ -859,8 +859,6 @@ gom_sqlite_driver_rekey_thread (gpointer user_data)
                                     G_IO_ERROR_BUSY,
                                     "Cannot rekey while SQLite statements are active");
     }
-
-  gom_sqlite_pool_clear_idle (task->driver->pool);
 
   if (!gom_sqlite_driver_exec_sql (db,
                                    "PRAGMA wal_checkpoint(FULL)",
@@ -944,6 +942,25 @@ gom_sqlite_driver_rekey_thread (gpointer user_data)
                       "encrypted database");
 
   return dex_future_new_true ();
+}
+
+static DexFuture *
+gom_sqlite_driver_rekey_thread (gpointer user_data)
+{
+  GomSqliteRekeyTask *task = user_data;
+  g_autoptr(GError) error = NULL;
+  DexFuture *future;
+
+  g_assert (task != NULL);
+  g_assert (GOM_IS_SQLITE_DRIVER (task->driver));
+
+  if (!gom_sqlite_pool_begin_rekey (task->driver->pool, &error))
+    return dex_future_new_for_error (g_steal_pointer (&error));
+
+  future = gom_sqlite_driver_rekey_exclusive_thread (task);
+  gom_sqlite_pool_end_rekey (task->driver->pool);
+
+  return future;
 }
 
 static DexFuture *

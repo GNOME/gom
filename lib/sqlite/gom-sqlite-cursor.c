@@ -248,6 +248,7 @@ gom_sqlite_cursor_close (GomCursor *cursor)
   self->closed = TRUE;
   self->on_row = FALSE;
   g_clear_object (&self->statement);
+  g_clear_object (&cursor->repository);
   GOM_TRACE_END_MARK (start_time, "Cursor", "close", "sqlite closed");
   return dex_future_new_true ();
 }
@@ -283,6 +284,7 @@ gom_sqlite_cursor_exhaust_thread (gpointer user_data)
   stmt = NULL;
   g_clear_object (&self->statement);
   self->closed = TRUE;
+  g_clear_object (&GOM_CURSOR (self)->repository);
 
   if (error == NULL)
     return dex_future_new_true ();

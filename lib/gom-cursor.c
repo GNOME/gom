@@ -1229,14 +1229,6 @@ gom_cursor_materialize (GomCursor  *self,
   g_return_val_if_fail (GOM_IS_CURSOR (self), NULL);
 
   entity_type = self->entity_type;
-  repository = self->repository;
-  g_assert (GOM_IS_REPOSITORY (repository));
-  registry = _gom_repository_get_registry (repository);
-  session = _gom_cursor_dup_session (self);
-
-  if (session != NULL && _gom_session_is_closed (session))
-    g_clear_object (&session);
-
   if (entity_type == G_TYPE_INVALID)
     {
       g_set_error_literal (error,
@@ -1245,6 +1237,18 @@ gom_cursor_materialize (GomCursor  *self,
                            "Cursor does not have an entity type");
       return NULL;
     }
+
+  n_columns = gom_cursor_get_n_columns (self);
+  if (n_columns == 0)
+    return NULL;
+
+  repository = self->repository;
+  g_assert (GOM_IS_REPOSITORY (repository));
+  registry = _gom_repository_get_registry (repository);
+  session = _gom_cursor_dup_session (self);
+
+  if (session != NULL && _gom_session_is_closed (session))
+    g_clear_object (&session);
 
   if (!(entity_spec = _gom_registry_lookup_entity_by_type (registry, entity_type)))
     {
@@ -1257,11 +1261,6 @@ gom_cursor_materialize (GomCursor  *self,
     }
 
   entity_class = g_type_class_get (entity_type);
-  n_columns = gom_cursor_get_n_columns (self);
-
-  if (n_columns == 0)
-    return NULL;
-
   g_assert (entity_class != NULL);
 
   if (!self->discriminator_cached)

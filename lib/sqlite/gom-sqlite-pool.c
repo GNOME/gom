@@ -33,10 +33,14 @@ struct _GomSqlitePool
   gboolean       foreign_keys_set;
   gboolean       foreign_keys;
   GMutex         mutex;
+  GCond          lease_changed;
   GPtrArray     *idle_connections;
   DexThreadPool *thread_pool;
   DexLimiter    *lease_limiter;
   DexLimiter    *open_limiter;
+  guint          active_leases;
+  guint          opening_connections;
+  gboolean       rekeying;
 };
 
 struct _GomSqlitePoolClass
@@ -56,6 +60,16 @@ enum
 static GParamSpec *properties[N_PROPS];
 
 static void
+gom_sqlite_pool_clear_idle_locked (GomSqlitePool *self)
+{
+  g_assert (GOM_IS_SQLITE_POOL (self));
+
+  for (guint i = 0; i < self->idle_connections->len; i++)
+    gom_sqlite_connection_close (g_ptr_array_index (self->idle_connections, i));
+  g_ptr_array_set_size (self->idle_connections, 0);
+}
+
+static void
 gom_sqlite_pool_finalize (GObject *object)
 {
   GomSqlitePool *self = (GomSqlitePool *)object;
@@ -71,6 +85,7 @@ gom_sqlite_pool_finalize (GObject *object)
     close_future = dex_thread_pool_close (self->thread_pool, DEX_THREAD_POOL_SHUTDOWN_DRAIN);
 
   g_mutex_clear (&self->mutex);
+  g_cond_clear (&self->lease_changed);
 
   g_clear_pointer (&self->idle_connections, g_ptr_array_unref);
   dex_clear (&self->open_limiter);
@@ -141,6 +156,7 @@ static void
 gom_sqlite_pool_init (GomSqlitePool *self)
 {
   g_mutex_init (&self->mutex);
+  g_cond_init (&self->lease_changed);
 
   self->idle_connections = g_ptr_array_new_with_free_func (g_object_unref);
   self->thread_pool = dex_thread_pool_new (GOM_SQLITE_POOL_OPEN_THREADS);
@@ -179,10 +195,32 @@ gom_sqlite_pool_return_connection (GomSqlitePool       *self,
   g_return_if_fail (GOM_IS_SQLITE_CONNECTION (connection));
 
   g_mutex_lock (&self->mutex);
-  g_ptr_array_add (self->idle_connections, g_object_ref (connection));
+  g_assert (self->active_leases > 0);
+  self->active_leases--;
+  if (self->rekeying)
+    gom_sqlite_connection_close (connection);
+  else
+    g_ptr_array_add (self->idle_connections, g_object_ref (connection));
+  g_cond_broadcast (&self->lease_changed);
   g_mutex_unlock (&self->mutex);
 
   dex_limiter_release (self->lease_limiter);
+}
+
+static GomSqliteLease *
+gom_sqlite_pool_create_lease_locked (GomSqlitePool       *self,
+                                     GomSqliteConnection *connection)
+{
+  GomSqliteLease *lease;
+
+  g_assert (GOM_IS_SQLITE_POOL (self));
+  g_assert (GOM_IS_SQLITE_CONNECTION (connection));
+
+  lease = gom_sqlite_lease_new (connection, self);
+  if (lease != NULL)
+    self->active_leases++;
+
+  return lease;
 }
 
 static DexFuture *
@@ -191,29 +229,50 @@ gom_sqlite_pool_open_complete_cb (DexFuture *completed,
 {
   GomSqlitePool *self = user_data;
   g_autoptr(GError) error = NULL;
-  GomSqliteLease *lease;
+  GomSqliteLease *lease = NULL;
   const GValue *value;
+  gboolean unavailable;
 
   g_assert (DEX_IS_FUTURE (completed));
   g_assert (GOM_IS_SQLITE_POOL (self));
 
-  if (!(value = dex_future_get_value (completed, &error)))
+  value = dex_future_get_value (completed, &error);
+  g_mutex_lock (&self->mutex);
+  g_assert (self->opening_connections > 0);
+  self->opening_connections--;
+  unavailable = self->rekeying;
+
+  if (value != NULL)
     {
-      dex_limiter_release (self->lease_limiter);
-      return dex_future_new_for_error (g_steal_pointer (&error));
+      GomSqliteConnection *connection;
+
+      g_assert (G_VALUE_HOLDS (value, GOM_TYPE_SQLITE_CONNECTION));
+      connection = g_value_get_object (value);
+      if (unavailable)
+        gom_sqlite_connection_close (connection);
+      else
+        lease = gom_sqlite_pool_create_lease_locked (self, connection);
     }
 
-  g_assert (G_VALUE_HOLDS (value, GOM_TYPE_SQLITE_CONNECTION));
+  g_cond_broadcast (&self->lease_changed);
+  g_mutex_unlock (&self->mutex);
 
-  if (!(lease = gom_sqlite_lease_new (g_value_get_object (value), self)))
-    {
-      dex_limiter_release (self->lease_limiter);
-      return dex_future_new_reject (G_IO_ERROR,
-                                    G_IO_ERROR_FAILED,
-                                    "Failed to create SQLite lease");
-    }
+  if (lease != NULL)
+    return dex_future_new_take_object (lease);
 
-  return dex_future_new_take_object (lease);
+  dex_limiter_release (self->lease_limiter);
+
+  if (error != NULL)
+    return dex_future_new_for_error (g_steal_pointer (&error));
+
+  if (unavailable)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_BUSY,
+                                  "SQLite rekey is in progress");
+
+  return dex_future_new_reject (G_IO_ERROR,
+                                G_IO_ERROR_FAILED,
+                                "Failed to create SQLite lease");
 }
 
 static DexFuture *
@@ -233,13 +292,24 @@ gom_sqlite_pool_acquire_permit_cb (DexFuture *completed,
     return dex_future_new_for_error (g_steal_pointer (&error));
 
   g_mutex_lock (&self->mutex);
+  if (self->rekeying)
+    {
+      g_mutex_unlock (&self->mutex);
+      dex_limiter_release (self->lease_limiter);
+      return dex_future_new_reject (G_IO_ERROR,
+                                    G_IO_ERROR_BUSY,
+                                    "SQLite rekey is in progress");
+    }
+
   if (self->idle_connections->len > 0)
     connection = g_ptr_array_steal_index (self->idle_connections, self->idle_connections->len - 1);
-  g_mutex_unlock (&self->mutex);
 
   if (connection != NULL)
     {
-      if (!(lease = gom_sqlite_lease_new (connection, self)))
+      lease = gom_sqlite_pool_create_lease_locked (self, connection);
+      g_mutex_unlock (&self->mutex);
+
+      if (lease == NULL)
         {
           dex_limiter_release (self->lease_limiter);
           return dex_future_new_reject (G_IO_ERROR,
@@ -249,6 +319,9 @@ gom_sqlite_pool_acquire_permit_cb (DexFuture *completed,
 
       return dex_future_new_take_object (lease);
     }
+
+  self->opening_connections++;
+  g_mutex_unlock (&self->mutex);
 
   return dex_future_finally (gom_sqlite_connection_new (self->uri,
                                                         self->encryption_key,
@@ -265,7 +338,18 @@ gom_sqlite_pool_acquire_permit_cb (DexFuture *completed,
 DexFuture *
 gom_sqlite_pool_acquire (GomSqlitePool *self)
 {
+  gboolean rekeying;
+
   dex_return_error_if_fail (GOM_IS_SQLITE_POOL (self));
+
+  g_mutex_lock (&self->mutex);
+  rekeying = self->rekeying;
+  g_mutex_unlock (&self->mutex);
+
+  if (rekeying)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_BUSY,
+                                  "SQLite rekey is in progress");
 
   return dex_future_then (dex_limiter_acquire (self->lease_limiter),
                           gom_sqlite_pool_acquire_permit_cb,
@@ -273,13 +357,48 @@ gom_sqlite_pool_acquire (GomSqlitePool *self)
                           g_object_unref);
 }
 
+gboolean
+gom_sqlite_pool_begin_rekey (GomSqlitePool  *self,
+                             GError        **error)
+{
+  gint64 deadline;
+
+  g_return_val_if_fail (GOM_IS_SQLITE_POOL (self), FALSE);
+
+  deadline = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
+
+  g_mutex_lock (&self->mutex);
+  g_assert (!self->rekeying);
+  self->rekeying = TRUE;
+
+  gom_sqlite_pool_clear_idle_locked (self);
+
+  while (self->active_leases > 1 || self->opening_connections > 0)
+    {
+      if (!g_cond_wait_until (&self->lease_changed, &self->mutex, deadline))
+        {
+          self->rekeying = FALSE;
+          g_mutex_unlock (&self->mutex);
+          g_set_error_literal (error,
+                               G_IO_ERROR,
+                               G_IO_ERROR_BUSY,
+                               "Cannot rekey while SQLite connections are in use");
+          return FALSE;
+        }
+    }
+
+  g_mutex_unlock (&self->mutex);
+  return TRUE;
+}
+
 void
-gom_sqlite_pool_clear_idle (GomSqlitePool *self)
+gom_sqlite_pool_end_rekey (GomSqlitePool *self)
 {
   g_return_if_fail (GOM_IS_SQLITE_POOL (self));
 
   g_mutex_lock (&self->mutex);
-  g_ptr_array_set_size (self->idle_connections, 0);
+  g_assert (self->rekeying);
+  self->rekeying = FALSE;
   g_mutex_unlock (&self->mutex);
 }
 
@@ -295,7 +414,7 @@ gom_sqlite_pool_set_encryption_key (GomSqlitePool *self,
   if (encryption_key != NULL)
     self->encryption_key = g_bytes_ref (encryption_key);
 
-  g_ptr_array_set_size (self->idle_connections, 0);
+  gom_sqlite_pool_clear_idle_locked (self);
 
   g_mutex_unlock (&self->mutex);
 }

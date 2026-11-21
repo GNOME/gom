@@ -67,15 +67,23 @@ gom_sqlite_connection_finalize (GObject *object)
 {
   GomSqliteConnection *self = (GomSqliteConnection *)object;
 
+  gom_sqlite_connection_close (self);
+  g_clear_pointer (&self->encryption_key, g_bytes_unref);
+  g_clear_pointer (&self->uri, g_free);
+
+  G_OBJECT_CLASS (gom_sqlite_connection_parent_class)->finalize (object);
+}
+
+void
+gom_sqlite_connection_close (GomSqliteConnection *self)
+{
+  g_return_if_fail (GOM_IS_SQLITE_CONNECTION (self));
+
   if (self->native != NULL)
     {
       sqlite3_close_v2 (self->native);
       self->native = NULL;
     }
-  g_clear_pointer (&self->encryption_key, g_bytes_unref);
-  g_clear_pointer (&self->uri, g_free);
-
-  G_OBJECT_CLASS (gom_sqlite_connection_parent_class)->finalize (object);
 }
 
 static void

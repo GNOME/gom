@@ -1003,6 +1003,7 @@ test_cipher_rekey_reject_implicit_read (void)
   g_autoptr(GomQueryBuilder) query_builder = NULL;
   g_autoptr(GomQuery) query = NULL;
   g_autoptr(GomCursor) cursor = NULL;
+  GWeakRef repository_weak;
   gboolean has_row;
   gboolean rekey_ok;
 
@@ -1031,6 +1032,7 @@ test_cipher_rekey_reject_implicit_read (void)
 
   repository = test_cipher_open_repository (db_uri, key_a, sizeof key_a, &error);
   g_assert_no_error (error);
+  g_weak_ref_init (&repository_weak, repository);
   driver = gom_repository_dup_driver (repository);
 
   query_builder = gom_query_builder_new ();
@@ -1058,6 +1060,8 @@ test_cipher_rekey_reject_implicit_read (void)
   g_clear_error (&error);
   g_clear_object (&repository);
   g_assert_no_error (error);
+  g_assert_null (g_weak_ref_get (&repository_weak));
+  g_weak_ref_clear (&repository_weak);
 
   options = test_cipher_create_options (key_b, sizeof key_b);
   rekey_ok = dex_await_boolean (gom_driver_rekey (driver, options), &error);
