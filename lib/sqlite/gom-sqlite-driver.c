@@ -55,6 +55,7 @@
 #include "gom-util-private.h"
 
 #define GOM_SQLITE_LOCK_RETRY_TIMEOUT_MS 250
+#define GOM_SQLITE_WAL_RETRY_TIMEOUT_MS  2000
 #define GOM_SQLITE_LOCK_RETRY_USEC       1000
 #define GOM_SQLITE_LOCK_RETRY_MAX_USEC   10000
 
@@ -1123,9 +1124,9 @@ gom_sqlite_driver_result_is_lock_contention (int rc)
 }
 
 static gint64
-gom_sqlite_driver_lock_retry_deadline (void)
+gom_sqlite_driver_lock_retry_deadline (guint timeout_ms)
 {
-  return g_get_monotonic_time () + (GOM_SQLITE_LOCK_RETRY_TIMEOUT_MS * G_TIME_SPAN_MILLISECOND);
+  return g_get_monotonic_time () + (timeout_ms * G_TIME_SPAN_MILLISECOND);
 }
 
 static guint
@@ -1172,6 +1173,7 @@ gom_sqlite_driver_wait_for_lock (const char *action,
 static void
 gom_sqlite_driver_set_lock_error (sqlite3     *db,
                                   const char  *action,
+                                  guint        timeout_ms,
                                   GError     **error)
 {
   g_assert (db != NULL);
@@ -1182,7 +1184,7 @@ gom_sqlite_driver_set_lock_error (sqlite3     *db,
                GOM_ERROR_BUSY_TIMEOUT,
                "SQLite %s timed out after %u ms waiting for SQLITE_BUSY/SQLITE_LOCKED: %s",
                action,
-               GOM_SQLITE_LOCK_RETRY_TIMEOUT_MS,
+               timeout_ms,
                sqlite3_errmsg (db));
 }
 
@@ -1199,7 +1201,7 @@ gom_sqlite_driver_step (sqlite3_stmt  *stmt,
   g_return_val_if_fail (action != NULL, SQLITE_MISUSE);
 
   db = sqlite3_db_handle (stmt);
-  deadline = gom_sqlite_driver_lock_retry_deadline ();
+  deadline = gom_sqlite_driver_lock_retry_deadline (GOM_SQLITE_LOCK_RETRY_TIMEOUT_MS);
 
   for (guint attempt = 0;; attempt++)
     {
@@ -1211,7 +1213,7 @@ gom_sqlite_driver_step (sqlite3_stmt  *stmt,
         break;
     }
 
-  gom_sqlite_driver_set_lock_error (db, action, error);
+  gom_sqlite_driver_set_lock_error (db, action, GOM_SQLITE_LOCK_RETRY_TIMEOUT_MS, error);
   return rc;
 }
 
@@ -1231,7 +1233,7 @@ gom_sqlite_driver_prepare (sqlite3       *db,
   g_assert (action != NULL);
 
   *stmt = NULL;
-  deadline = gom_sqlite_driver_lock_retry_deadline ();
+  deadline = gom_sqlite_driver_lock_retry_deadline (GOM_SQLITE_LOCK_RETRY_TIMEOUT_MS);
 
   for (guint attempt = 0;; attempt++)
     {
@@ -1249,7 +1251,7 @@ gom_sqlite_driver_prepare (sqlite3       *db,
         break;
     }
 
-  gom_sqlite_driver_set_lock_error (db, action, error);
+  gom_sqlite_driver_set_lock_error (db, action, GOM_SQLITE_LOCK_RETRY_TIMEOUT_MS, error);
   return rc;
 }
 
@@ -1257,7 +1259,7 @@ static gboolean
 gom_sqlite_driver_exec_sql_full (sqlite3     *db,
                                  const char  *sql,
                                  const char  *action,
-                                 gboolean     retry_locked,
+                                 guint        timeout_ms,
                                  GError     **error)
 {
   char *errmsg = NULL;
@@ -1269,8 +1271,8 @@ gom_sqlite_driver_exec_sql_full (sqlite3     *db,
   g_assert (sql != NULL);
   g_assert (action != NULL);
 
-  if (retry_locked)
-    deadline = gom_sqlite_driver_lock_retry_deadline ();
+  if (timeout_ms > 0)
+    deadline = gom_sqlite_driver_lock_retry_deadline (timeout_ms);
 
   GOM_TRACE_MARK ("SQLite", "execute", "%s: %s", action, sql);
   for (guint attempt = 0;; attempt++)
@@ -1285,7 +1287,7 @@ gom_sqlite_driver_exec_sql_full (sqlite3     *db,
       if (!gom_sqlite_driver_result_is_lock_contention (rc))
         break;
 
-      if (!retry_locked)
+      if (timeout_ms == 0)
         break;
 
       g_clear_pointer (&errmsg, sqlite3_free);
@@ -1293,9 +1295,9 @@ gom_sqlite_driver_exec_sql_full (sqlite3     *db,
         break;
     }
 
-  if (retry_locked && gom_sqlite_driver_result_is_lock_contention (rc))
+  if (timeout_ms > 0 && gom_sqlite_driver_result_is_lock_contention (rc))
     {
-      gom_sqlite_driver_set_lock_error (db, action, error);
+      gom_sqlite_driver_set_lock_error (db, action, timeout_ms, error);
       GOM_TRACE_END_MARK (start_time, "SQLite", "execute", "locked: %s", action);
       g_clear_pointer (&errmsg, sqlite3_free);
       return FALSE;
@@ -1318,7 +1320,18 @@ gom_sqlite_driver_exec_sql (sqlite3     *db,
                             const char  *action,
                             GError     **error)
 {
-  return gom_sqlite_driver_exec_sql_full (db, sql, action, TRUE, error);
+  return gom_sqlite_driver_exec_sql_full (db, sql, action, GOM_SQLITE_LOCK_RETRY_TIMEOUT_MS, error);
+}
+
+gboolean
+gom_sqlite_driver_configure_wal (sqlite3  *db,
+                                 GError  **error)
+{
+  return gom_sqlite_driver_exec_sql_full (db,
+                                          "PRAGMA journal_mode = WAL",
+                                          "configure SQLite WAL mode",
+                                          GOM_SQLITE_WAL_RETRY_TIMEOUT_MS,
+                                          error);
 }
 
 static const char *
@@ -4550,7 +4563,7 @@ gom_sqlite_driver_execute_sql_thread (gpointer user_data)
                                    &error))
     return dex_future_new_for_error (g_steal_pointer (&error));
 
-  if (!gom_sqlite_driver_exec_sql_full (db, script, "execute SQL script", FALSE, &error))
+  if (!gom_sqlite_driver_exec_sql_full (db, script, "execute SQL script", 0, &error))
     {
       gom_sqlite_driver_exec_sql (db, "ROLLBACK", "rollback SQL transaction", NULL);
       return dex_future_new_for_error (g_steal_pointer (&error));
