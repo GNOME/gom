@@ -46,12 +46,12 @@ struct _GomDeltaClass
   GObjectClass parent_class;
 };
 
-static void gom_delta_entry_clear (GomDeltaEntry *entry);
+static void gom_delta_entry_free (GomDeltaEntry *entry);
 
 G_DEFINE_FINAL_TYPE (GomDelta, gom_delta, G_TYPE_OBJECT)
 
 static void
-gom_delta_entry_clear (GomDeltaEntry *entry)
+gom_delta_entry_free (GomDeltaEntry *entry)
 {
   if (entry == NULL)
     return;
@@ -63,6 +63,8 @@ gom_delta_entry_clear (GomDeltaEntry *entry)
 
   if (G_IS_VALUE (&entry->current_value))
     g_value_unset (&entry->current_value);
+
+  g_free (entry);
 }
 
 static void
@@ -87,7 +89,7 @@ static void
 gom_delta_init (GomDelta *self)
 {
   self->entity_type = G_TYPE_INVALID;
-  self->entries = g_ptr_array_new_with_free_func ((GDestroyNotify)gom_delta_entry_clear);
+  self->entries = g_ptr_array_new_with_free_func ((GDestroyNotify)gom_delta_entry_free);
 }
 
 GomDelta *
