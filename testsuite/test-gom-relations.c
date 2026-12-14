@@ -25,6 +25,7 @@
 
 #include <libgom.h>
 
+#include "gom-driver-private.h"
 #include "test-util.h"
 
 typedef struct _TestRelationAuthor      TestRelationAuthor;
@@ -33,6 +34,8 @@ typedef struct _TestRelationBook        TestRelationBook;
 typedef struct _TestRelationBookClass   TestRelationBookClass;
 typedef struct _TestRelationTag         TestRelationTag;
 typedef struct _TestRelationTagClass    TestRelationTagClass;
+typedef struct _TestGuestAuthor         TestGuestAuthor;
+typedef struct _TestGuestAuthorClass    TestGuestAuthorClass;
 
 struct _TestRelationAuthor
 {
@@ -44,6 +47,16 @@ struct _TestRelationAuthor
 struct _TestRelationAuthorClass
 {
   GomEntityClass parent_class;
+};
+
+struct _TestGuestAuthor
+{
+  TestRelationAuthor parent_instance;
+};
+
+struct _TestGuestAuthorClass
+{
+  TestRelationAuthorClass parent_class;
 };
 
 struct _TestRelationBook
@@ -100,6 +113,7 @@ static GParamSpec *test_relation_author_properties[TEST_RELATION_AUTHOR_N_PROPS]
 static GParamSpec *test_relation_book_properties[TEST_RELATION_BOOK_N_PROPS];
 static GParamSpec *test_relation_tag_properties[TEST_RELATION_TAG_N_PROPS];
 
+static GType test_guest_author_get_type    (void);
 static GType test_relation_author_get_type (void) G_GNUC_CONST;
 static GType test_relation_book_get_type   (void) G_GNUC_CONST;
 static GType test_relation_tag_get_type    (void) G_GNUC_CONST;
@@ -107,10 +121,23 @@ static GType test_relation_tag_get_type    (void) G_GNUC_CONST;
 #define TEST_RELATION_AUTHOR_TYPE (test_relation_author_get_type ())
 #define TEST_RELATION_BOOK_TYPE (test_relation_book_get_type ())
 #define TEST_RELATION_TAG_TYPE (test_relation_tag_get_type ())
+#define TEST_GUEST_AUTHOR_TYPE (test_guest_author_get_type ())
 
 G_DEFINE_TYPE (TestRelationAuthor, test_relation_author, GOM_TYPE_ENTITY)
 G_DEFINE_TYPE (TestRelationBook, test_relation_book, GOM_TYPE_ENTITY)
 G_DEFINE_TYPE (TestRelationTag, test_relation_tag, GOM_TYPE_ENTITY)
+G_DEFINE_TYPE (TestGuestAuthor, test_guest_author, TEST_RELATION_AUTHOR_TYPE)
+
+static void
+test_guest_author_class_init (TestGuestAuthorClass *klass)
+{
+  gom_entity_class_set_discriminator_value (GOM_ENTITY_CLASS (klass), "7");
+}
+
+static void
+test_guest_author_init (TestGuestAuthor *self)
+{
+}
 
 static void
 test_relation_author_finalize (GObject *object)
@@ -1209,6 +1236,815 @@ test_relations_entity_list_model_query_validation (void)
 }
 
 static void
+test_sqlite_init_with_sql (TestSqliteContext *context,
+                           const char        *name,
+                           const char        *sql)
+{
+  g_autoptr(GError) error = NULL;
+  sqlite3 *db = NULL;
+
+  g_assert_true (test_sqlite_context_init (context, name, &error));
+  g_assert_no_error (error);
+  test_sqlite_open (context->db_path, &db);
+  test_sqlite_exec_ok (db, sql);
+  test_sqlite_close (db);
+}
+
+static GomQuery *
+test_sqlite_relation_query (const char *relation,
+                            gboolean    with_count)
+{
+  g_autoptr(GomQueryBuilder) builder = gom_query_builder_new ();
+  g_autoptr(GError) error = NULL;
+  GomQuery *query;
+
+  gom_query_builder_set_target_relation (builder, relation);
+  query = with_count ? gom_query_builder_build_with_count (builder, &error)
+                     : gom_query_builder_build (builder, &error);
+  g_assert_no_error (error);
+  return query;
+}
+
+static void
+test_sqlite_await_error (DexFuture *future,
+                         GQuark     domain,
+                         int        code)
+{
+  g_autoptr(GError) error = NULL;
+
+  g_assert_false (dex_await (future, &error));
+  g_assert_error (error, domain, code);
+}
+
+static void
+test_sqlite_await_timeout (DexFuture *future)
+{
+  test_sqlite_await_error (dex_future_with_timeout_msec (future, 25),
+                           DEX_ERROR,
+                           DEX_ERROR_TIMED_OUT);
+}
+
+static void
+test_sqlite_await_step (DexFuture *started)
+{
+  g_autoptr(GError) error = NULL;
+
+  g_assert_true (dex_await (dex_future_with_timeout_seconds (started, 5), &error));
+  g_assert_no_error (error);
+}
+
+static void
+test_sqlite_next_id (GomCursor *cursor,
+                     gint64     expected)
+{
+  g_autoptr(GError) error = NULL;
+
+  g_assert_true (dex_await_boolean (gom_cursor_next (cursor), &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (gom_cursor_get_column_int64 (cursor, 0), ==, expected);
+}
+
+static void
+test_sqlite_expect_eof (GomCursor *cursor)
+{
+  g_autoptr(GError) error = NULL;
+
+  g_assert_false (dex_await_boolean (gom_cursor_next (cursor), &error));
+  g_assert_no_error (error);
+}
+
+static gboolean
+test_sqlite_heap_limit_subprocess (void)
+{
+  /* The heap limit applies to all connections in the SQLite module. */
+  if (g_test_subprocess ())
+    return TRUE;
+
+  g_test_trap_subprocess (NULL, 5 * G_TIME_SPAN_SECOND, 0);
+  g_test_trap_assert_passed ();
+  return FALSE;
+}
+
+static void
+test_sqlite_limit_heap (GomDriver *driver)
+{
+  static const char sql[] = "PRAGMA hard_heap_limit = 33554432";
+  g_autoptr(GBytes) statement = g_bytes_new_static (sql, sizeof sql - 1);
+  g_autoptr(GError) error = NULL;
+
+  g_assert_true (dex_await (_gom_driver_execute_sql (driver, statement), &error));
+  g_assert_no_error (error);
+}
+
+static void
+test_sqlite_flush_author (GomRepository *repository,
+                          GomSession    *session)
+{
+  g_autoptr(GomEntity) author = g_object_new (TEST_RELATION_AUTHOR_TYPE,
+                                              "name", "Pending",
+                                              NULL);
+  g_autoptr(GError) error = NULL;
+
+  gom_entity_set_repository (author, repository);
+  g_assert_true (dex_await (gom_session_persist (session, author), &error));
+  g_assert_no_error (error);
+  g_assert_true (dex_await (gom_session_flush (session), &error));
+  g_assert_no_error (error);
+}
+
+static DexFuture *
+test_sqlite_expect_step (GomCursor *cursor)
+{
+  DexPromise *started = dex_promise_new ();
+
+  g_object_set_data_full (G_OBJECT (cursor),
+                          "gom-test-sqlite-step-started",
+                          dex_ref (started),
+                          dex_unref);
+
+  return DEX_FUTURE (started);
+}
+
+static void
+test_sqlite_repository_finalized (gpointer  data,
+                                  GObject  *repository)
+{
+  GomCursor *cursor = data;
+
+  g_assert_cmpuint (gom_cursor_get_n_columns (cursor), ==, 0);
+  g_assert_cmpint (gom_cursor_get_column_int64 (cursor, 0), ==, 0);
+  g_object_set_data (G_OBJECT (cursor), "repository-finalized", GINT_TO_POINTER (TRUE));
+}
+
+static void
+test_relations_cancel_sqlite_read (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GomRegistry) registry = test_relations_create_registry ();
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomSession) session = NULL;
+  g_autoptr(GomQuery) query = test_sqlite_relation_query ("slow_read", FALSE);
+  g_autoptr(GomQuery) counted_query = test_sqlite_relation_query ("slow_read", TRUE);
+  g_autoptr(GomCursor) cursor = NULL;
+  g_autoptr(GomCursor) other_cursor = NULL;
+  g_autoptr(DexFuture) counted_read = NULL;
+  g_autoptr(DexFuture) started = NULL;
+  g_autoptr(DexFuture) read = NULL;
+  g_autoptr(DexFuture) close = NULL;
+  g_autoptr(DexFuture) relative_seek = NULL;
+  g_autoptr(DexFuture) absolute_seek = NULL;
+  const char *borrowed_name;
+  gint64 getter_start;
+  sqlite3 *db = NULL;
+
+  test_sqlite_init_with_sql (&context, "gom-read-cancel-XXXXXX",
+                             "CREATE VIEW slow_read AS WITH RECURSIVE seq(n) AS ("
+                             " VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<100000000"
+                             ") SELECT 1 AS total UNION ALL SELECT sum(n) FROM seq");
+
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+
+  {
+    g_autoptr(DexTaskGroup) group = dex_task_group_new (DEX_TASK_GROUP_FLAGS_NONE);
+
+    /* Cancel enough counts to cover every lease in the repository pool. */
+    for (guint i = 0; i < 4; i++)
+      g_assert_true (dex_task_group_add (group, gom_repository_count (repository, query)));
+    dex_task_group_cancel (group);
+  }
+
+  cursor = dex_await_object (dex_future_with_timeout_seconds (gom_repository_query (repository, query),
+                                                              2),
+                             &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (cursor);
+  g_assert_true (dex_await (gom_cursor_close (cursor), &error));
+  g_assert_no_error (error);
+  g_clear_object (&cursor);
+
+  session = dex_await_object (gom_repository_begin_session (repository), &error);
+  g_assert_no_error (error);
+
+  counted_read = gom_session_query (session, counted_query);
+  test_sqlite_await_timeout (dex_ref (counted_read));
+
+  for (guint i = 0; i < 2; i++)
+    {
+      g_autoptr(DexFuture) pending = i == 0
+        ? gom_repository_query (repository, counted_query)
+        : gom_repository_count (repository, counted_query);
+
+      test_sqlite_await_timeout (dex_ref (pending));
+      test_sqlite_await_error (dex_future_with_timeout_seconds (g_steal_pointer (&pending), 2), DEX_ERROR, DEX_ERROR_FIBER_CANCELLED);
+    }
+
+  cursor = dex_await_object (dex_future_with_timeout_seconds (gom_session_query (session, query),
+                                                              2),
+                             &error);
+  g_assert_no_error (error);
+  test_sqlite_await_error (g_steal_pointer (&counted_read), G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  test_sqlite_next_id (cursor, 1);
+
+  started = test_sqlite_expect_step (cursor);
+  read = gom_cursor_next (cursor);
+  test_sqlite_await_step (g_steal_pointer (&started));
+  read = dex_future_with_timeout_msec (read, 25);
+  g_assert_cmpuint (gom_cursor_get_n_columns (cursor), ==, 1);
+  g_assert_cmpstr (gom_cursor_get_column_name (cursor, 0), ==, "total");
+  test_sqlite_await_error (g_steal_pointer (&read),
+                           DEX_ERROR,
+                           DEX_ERROR_TIMED_OUT);
+  test_sqlite_await_error (gom_cursor_next (cursor), G_IO_ERROR, G_IO_ERROR_FAILED);
+  g_assert_true (dex_await (gom_cursor_rewind (cursor), &error));
+  g_assert_no_error (error);
+  test_sqlite_next_id (cursor, 1);
+
+  other_cursor = dex_await_object (gom_session_query (session, query), &error);
+  g_assert_no_error (error);
+  g_assert_true (dex_await_boolean (gom_cursor_next (other_cursor), &error));
+  g_assert_no_error (error);
+
+  started = test_sqlite_expect_step (cursor);
+  read = gom_cursor_move_relative (cursor, 1);
+  test_sqlite_await_step (g_steal_pointer (&started));
+  read = dex_future_with_timeout_msec (read, 25);
+  /* Give SQLite time to enter the slow step on the shared connection. */
+  dex_await (dex_timeout_new_msec (5), NULL);
+  getter_start = g_get_monotonic_time ();
+  g_assert_cmpint (gom_cursor_get_column_int64 (other_cursor, 0), ==, 1);
+  g_assert_cmpstr (gom_cursor_get_column_string (other_cursor, 0), ==, "1");
+  g_assert_cmpint (g_get_monotonic_time () - getter_start, <, G_TIME_SPAN_SECOND);
+  g_clear_object (&other_cursor);
+  test_sqlite_await_error (g_steal_pointer (&read),
+                           DEX_ERROR,
+                           DEX_ERROR_TIMED_OUT);
+  test_sqlite_await_error (gom_cursor_next (cursor), G_IO_ERROR, G_IO_ERROR_FAILED);
+
+  other_cursor = dex_await_object (gom_session_query (session, query), &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (other_cursor);
+
+  started = test_sqlite_expect_step (cursor);
+  read = gom_cursor_move_absolute (cursor, 1);
+  test_sqlite_await_step (g_steal_pointer (&started));
+  read = dex_future_with_timeout_msec (read, 25);
+  close = gom_cursor_close (cursor);
+  relative_seek = gom_cursor_move_relative (other_cursor, 1);
+  absolute_seek = gom_cursor_move_absolute (other_cursor, 0);
+
+  test_sqlite_await_error (g_steal_pointer (&read),
+                           DEX_ERROR,
+                           DEX_ERROR_TIMED_OUT);
+  g_assert_true (dex_await (g_steal_pointer (&close), &error));
+  g_assert_no_error (error);
+  g_assert_true (dex_await_boolean (g_steal_pointer (&relative_seek), &error));
+  g_assert_no_error (error);
+  g_assert_true (dex_await_boolean (g_steal_pointer (&absolute_seek), &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (gom_cursor_get_column_int64 (other_cursor, 0), ==, 1);
+  g_assert_true (dex_await (gom_cursor_close (other_cursor), &error));
+  g_assert_no_error (error);
+  g_assert_true (dex_await (gom_session_commit (session), &error));
+  g_assert_no_error (error);
+
+  g_clear_object (&cursor);
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+  g_assert_true (dex_await_boolean (gom_cursor_next (cursor), &error));
+  g_assert_no_error (error);
+
+  started = test_sqlite_expect_step (cursor);
+  read = gom_cursor_next (cursor);
+  test_sqlite_await_step (g_steal_pointer (&started));
+  test_sqlite_await_timeout (g_steal_pointer (&read));
+
+  test_sqlite_await_error (gom_cursor_exhaust (cursor), G_IO_ERROR, G_IO_ERROR_FAILED);
+  g_assert_true (dex_await (gom_cursor_exhaust (cursor), &error));
+  g_assert_no_error (error);
+
+  g_clear_object (&cursor);
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+  started = test_sqlite_expect_step (cursor);
+  read = gom_cursor_exhaust (cursor);
+  test_sqlite_await_step (g_steal_pointer (&started));
+  test_sqlite_await_timeout (dex_ref (read));
+  test_sqlite_await_error (dex_future_with_timeout_seconds (g_steal_pointer (&read), 2), G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_assert_cmpuint (gom_cursor_get_n_columns (cursor), ==, 0);
+
+  g_clear_object (&cursor);
+  g_clear_object (&repository);
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+  borrowed_name = gom_cursor_get_column_name (cursor, 0);
+  g_assert_cmpstr (borrowed_name, ==, "total");
+
+  test_sqlite_open (context.db_path, &db);
+  test_sqlite_exec_ok (db,
+                       "DROP VIEW slow_read;"
+                       "CREATE VIEW slow_read AS SELECT 1 AS renamed_total;");
+  test_sqlite_close (db);
+
+  g_assert_true (dex_await_boolean (gom_cursor_next (cursor), &error));
+  g_assert_no_error (error);
+  g_assert_cmpstr (gom_cursor_get_column_name (cursor, 0), ==, "renamed_total");
+  g_assert_cmpstr (borrowed_name, ==, "total");
+
+  g_object_weak_ref (G_OBJECT (repository), test_sqlite_repository_finalized, cursor);
+  g_clear_object (&repository);
+  g_assert_true (dex_await (dex_future_with_timeout_seconds (gom_cursor_close (cursor), 2),
+                            &error));
+  g_assert_no_error (error);
+  g_assert_nonnull (g_object_get_data (G_OBJECT (cursor), "repository-finalized"));
+}
+
+static void
+test_relations_exhaust_cancelled_counted_cursor (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GomRegistry) registry = test_relations_create_registry ();
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomQuery) query = NULL;
+  g_autoptr(GomCursor) cursor = NULL;
+  g_autoptr(GomSession) session = NULL;
+  g_autoptr(DexFuture) started = NULL;
+  g_autoptr(DexFuture) read = NULL;
+
+  test_sqlite_init_with_sql (&context, "gom-counted-exhaust-XXXXXX",
+                             "CREATE TABLE ids (id INTEGER PRIMARY KEY);"
+                             "INSERT INTO ids VALUES (1), (2), (3);"
+                             "CREATE VIEW slow_projection AS SELECT CASE WHEN id<3 THEN id ELSE ("
+                             "  WITH RECURSIVE seq(n) AS ("
+                             "    VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<100000000"
+                             "  ) SELECT sum(n) FROM seq"
+                             ") END AS total FROM ids;");
+
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+  query = test_sqlite_relation_query ("slow_projection", TRUE);
+
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+  g_assert_cmpuint (gom_cursor_get_count (cursor), ==, 3);
+  test_sqlite_next_id (cursor, 1);
+  g_assert_true (dex_await_boolean (dex_future_with_timeout_msec (gom_cursor_next (cursor), 250),
+                                    &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (gom_cursor_get_column_int64 (cursor, 0), ==, 2);
+
+  started = test_sqlite_expect_step (cursor);
+  read = gom_cursor_next (cursor);
+  test_sqlite_await_step (g_steal_pointer (&started));
+  test_sqlite_await_timeout (g_steal_pointer (&read));
+
+  test_sqlite_await_error (gom_cursor_exhaust (cursor), G_IO_ERROR, G_IO_ERROR_FAILED);
+
+  session = dex_await_object (gom_repository_begin_session (repository), &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (session);
+  g_assert_true (dex_await (gom_session_rollback (session), &error));
+  g_assert_no_error (error);
+}
+
+static void
+test_relations_cursor_blob_heap_limit (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GomRegistry) registry = NULL;
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomSession) session = NULL;
+  g_autoptr(GomQuery) query = NULL;
+  g_autoptr(GomCursor) cursor = NULL;
+  g_auto(GValue) blob = G_VALUE_INIT;
+  g_autoptr(GBytes) stored = NULL;
+  sqlite3 *db = NULL;
+
+  if (!test_sqlite_heap_limit_subprocess ())
+    return;
+
+  test_sqlite_init_with_sql (&context, "gom-cursor-blob-XXXXXX",
+                             "CREATE TABLE ids (id INTEGER PRIMARY KEY, data BLOB);"
+                             "INSERT INTO ids VALUES (1, NULL), (2, x'41'),"
+                             "  (3, zeroblob(20971520)), (4, NULL), (5, NULL);"
+                             "CREATE VIEW blobs AS SELECT id, CASE id"
+                             "  WHEN 1 THEN zeroblob(67108864 + id)"
+                             "  WHEN 4 THEN zeroblob(33554430)"
+                             "  WHEN 5 THEN zeroblob(5)"
+                             "  ELSE data END AS payload FROM ids;");
+
+  registry = test_relations_create_registry ();
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+  test_sqlite_limit_heap (context.driver);
+
+  session = dex_await_object (gom_repository_begin_session (repository), &error);
+  g_assert_no_error (error);
+  test_sqlite_flush_author (repository, session);
+
+  query = test_sqlite_relation_query ("blobs", FALSE);
+  cursor = dex_await_object (gom_session_query (session, query), &error);
+  g_assert_no_error (error);
+
+  test_sqlite_next_id (cursor, 1);
+  g_assert_false (gom_cursor_get_column (cursor, 1, &blob));
+  g_assert_true (dex_await_boolean (gom_cursor_move_absolute (cursor, 0), &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (gom_cursor_get_column_int64 (cursor, 0), ==, 1);
+  test_sqlite_next_id (cursor, 2);
+  g_assert_true (gom_cursor_get_column (cursor, 1, &blob));
+  g_assert_true (G_VALUE_HOLDS (&blob, G_TYPE_BYTES));
+  g_assert_cmpuint (g_bytes_get_size (g_value_get_boxed (&blob)), ==, 1);
+
+  test_sqlite_next_id (cursor, 3);
+  stored = gom_cursor_dup_column_bytes (cursor, 1);
+  g_assert_nonnull (stored);
+  g_assert_cmpstr (gom_cursor_get_column_string (cursor, 1), ==, "");
+
+  test_sqlite_next_id (cursor, 4);
+
+  test_sqlite_next_id (cursor, 5);
+  g_value_unset (&blob);
+  g_assert_true (gom_cursor_get_column (cursor, 1, &blob));
+  g_assert_true (G_VALUE_HOLDS (&blob, G_TYPE_BYTES));
+  {
+    gsize length;
+    const void *data = g_bytes_get_data (g_value_get_boxed (&blob), &length);
+
+    g_assert_cmpmem (data, length, "\0\0\0\0\0", 5);
+  }
+
+  test_sqlite_expect_eof (cursor);
+  g_assert_true (dex_await (gom_cursor_close (cursor), &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (g_bytes_get_size (stored), ==, 20 * 1024 * 1024);
+  g_assert_true (dex_await (gom_session_commit (session), &error));
+  g_assert_no_error (error);
+
+  test_sqlite_open (context.db_path, &db);
+  g_assert_cmpint (test_sqlite_query_int64 (db, "SELECT count(*) FROM authors"), ==, 1);
+  test_sqlite_close (db);
+}
+
+static void
+test_relations_cursor_text_heap_limit (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GomRegistry) registry = NULL;
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomSession) session = NULL;
+  g_autoptr(GomQuery) query = NULL;
+  g_autoptr(GomCursor) cursor = NULL;
+  sqlite3 *db = NULL;
+
+  if (!test_sqlite_heap_limit_subprocess ())
+    return;
+
+  test_sqlite_init_with_sql (&context, "gom-cursor-text-XXXXXX",
+                             "PRAGMA encoding = 'UTF-16LE';"
+                             "CREATE TABLE texts (id INTEGER PRIMARY KEY, payload TEXT, raw BLOB);"
+                             "INSERT INTO texts VALUES (1, printf('%.*c', 6291456, 'a'), x'610000D8');");
+
+  registry = test_relations_create_registry ();
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+  test_sqlite_limit_heap (context.driver);
+
+  session = dex_await_object (gom_repository_begin_session (repository), &error);
+  g_assert_no_error (error);
+  test_sqlite_flush_author (repository, session);
+
+  query = test_sqlite_relation_query ("texts", FALSE);
+  cursor = dex_await_object (gom_session_query (session, query), &error);
+  g_assert_no_error (error);
+
+  test_sqlite_next_id (cursor, 1);
+  g_assert_true (g_str_has_prefix (gom_cursor_get_column_string (cursor, 2), "a"));
+  g_assert_null (gom_cursor_snapshot (cursor, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
+  g_clear_error (&error);
+  test_sqlite_expect_eof (cursor);
+  g_assert_true (dex_await (gom_cursor_close (cursor), &error));
+  g_assert_no_error (error);
+  g_assert_true (dex_await (gom_session_commit (session), &error));
+  g_assert_no_error (error);
+
+  test_sqlite_open (context.db_path, &db);
+  g_assert_cmpint (test_sqlite_query_int64 (db, "SELECT count(*) FROM authors"), ==, 1);
+  test_sqlite_close (db);
+}
+
+static void
+test_relations_cursor_discriminator_heap_limit (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GomRegistryBuilder) registry_builder = NULL;
+  g_autoptr(GomRegistry) registry = NULL;
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomQueryBuilder) builder = NULL;
+  g_autoptr(GomQuery) query = NULL;
+  g_autoptr(GomCursor) cursor = NULL;
+  g_autoptr(GListModel) authors = NULL;
+  GomEntityClass *author_class;
+
+  if (!test_sqlite_heap_limit_subprocess ())
+    return;
+
+  test_sqlite_init_with_sql (&context, "gom-cursor-discriminator-XXXXXX",
+                             "PRAGMA encoding = 'UTF-16LE';"
+                             "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, type);"
+                             "INSERT INTO authors VALUES (1, 'Base', NULL), (2, 'Guest', 7),"
+                             " (3, 'Guest', x'3700'),"
+                             " (4, 'Guest', '7' || char(0) || printf('%.*c', 6291456, 'a'));");
+
+  author_class = g_type_class_ref (TEST_RELATION_AUTHOR_TYPE);
+  gom_entity_class_set_discriminator_field (author_class, "type");
+  gom_entity_class_set_discriminator_value (author_class, "base");
+
+  registry_builder = gom_registry_builder_new ();
+  gom_registry_builder_add_entity_type (registry_builder, TEST_RELATION_AUTHOR_TYPE);
+  gom_registry_builder_add_entity_type (registry_builder, TEST_GUEST_AUTHOR_TYPE);
+  registry = gom_registry_builder_build (registry_builder);
+  g_type_class_unref (author_class);
+
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+  builder = gom_query_builder_new ();
+  gom_query_builder_set_target_entity_type (builder, TEST_RELATION_AUTHOR_TYPE);
+  gom_query_builder_add_ordering (builder,
+                                  gom_ordering_new (gom_field_expression_new ("id"),
+                                                    GOM_SORT_ASCENDING));
+  query = gom_query_builder_build (builder, &error);
+  g_assert_no_error (error);
+
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+  authors = dex_await_object (gom_cursor_exhaust_to_list (cursor), &error);
+  g_assert_no_error (error);
+  g_assert_cmpuint (g_list_model_get_n_items (authors), ==, 4);
+
+  for (guint i = 0; i < 4; i++)
+    {
+      g_autoptr(GomEntity) author = g_list_model_get_item (authors, i);
+      GType type = i == 0 ? TEST_RELATION_AUTHOR_TYPE : TEST_GUEST_AUTHOR_TYPE;
+
+      g_assert_true (G_OBJECT_TYPE (author) == type);
+    }
+
+  g_clear_object (&authors);
+  g_clear_object (&cursor);
+  test_sqlite_limit_heap (context.driver);
+
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+  authors = dex_await_object (gom_cursor_exhaust_to_list (cursor), &error);
+  g_assert_null (authors);
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
+  g_assert_true (g_str_has_prefix (error->message, "Failed to read cursor discriminator"));
+  g_assert_cmpuint (gom_cursor_get_n_columns (cursor), ==, 0);
+}
+
+static void
+test_relations_cursor_lock_timeout (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GomRegistry) registry = test_relations_create_registry ();
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomSession) writer = NULL;
+  g_autoptr(GomQuery) query = NULL;
+  g_autoptr(GomCursor) cursor = NULL;
+  g_autofree char *shared_uri = NULL;
+
+  test_sqlite_init_with_sql (&context, "gom-cursor-lock-XXXXXX",
+                             "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                             "INSERT INTO authors VALUES (1, 'Ada');");
+
+  shared_uri = g_strconcat (context.db_uri, "?cache=shared", NULL);
+  g_clear_object (&context.driver);
+  context.driver = gom_driver_open (shared_uri, &error);
+  g_assert_no_error (error);
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+
+  query = test_sqlite_relation_query ("authors", FALSE);
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+
+  writer = dex_await_object (gom_repository_begin_session (repository), &error);
+  g_assert_no_error (error);
+  test_sqlite_flush_author (repository, writer);
+
+  test_sqlite_await_error (gom_cursor_next (cursor), GOM_ERROR, GOM_ERROR_BUSY_TIMEOUT);
+  g_assert_true (dex_await (gom_session_rollback (writer), &error));
+  g_assert_no_error (error);
+
+  test_sqlite_next_id (cursor, 1);
+  test_sqlite_expect_eof (cursor);
+  g_assert_true (dex_await (gom_cursor_close (cursor), &error));
+  g_assert_no_error (error);
+}
+
+static void
+test_relations_cursor_utf16_blob (void)
+{
+  static const char * const sql[] = {
+    "PRAGMA encoding = 'UTF-16LE'; CREATE VIEW blobs AS SELECT x'6100000000D8' AS data;",
+    "PRAGMA encoding = 'UTF-16BE'; CREATE VIEW blobs AS SELECT x'00610000D800' AS data;",
+  };
+  g_autoptr(GomRegistry) registry = test_relations_create_registry ();
+
+  for (guint i = 0; i < G_N_ELEMENTS (sql); i++)
+    {
+      g_auto(TestSqliteContext) context = { 0 };
+      g_autoptr(GError) error = NULL;
+      g_autoptr(GomRepository) repository = NULL;
+      g_autoptr(GomQuery) query = NULL;
+      g_autoptr(GomCursor) cursor = NULL;
+      g_autoptr(GBytes) bytes = NULL;
+
+      test_sqlite_init_with_sql (&context, "gom-cursor-utf16-XXXXXX", sql[i]);
+
+      repository = test_sqlite_context_create_repository (&context, registry, &error);
+      g_assert_no_error (error);
+      query = test_sqlite_relation_query ("blobs", FALSE);
+      cursor = dex_await_object (gom_repository_query (repository, query), &error);
+      g_assert_no_error (error);
+
+      g_assert_true (dex_await_boolean (gom_cursor_next (cursor), &error));
+      g_assert_no_error (error);
+      g_assert_cmpstr (gom_cursor_get_column_string (cursor, 0), ==, "a");
+      bytes = gom_cursor_dup_column_bytes (cursor, 0);
+      g_assert_nonnull (bytes);
+      g_assert_cmpuint (g_bytes_get_size (bytes), ==, 6);
+      g_assert_true (dex_await (gom_cursor_close (cursor), &error));
+      g_assert_no_error (error);
+    }
+}
+
+static void
+test_relations_cursor_iteration (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GomRegistry) registry = test_relations_create_registry ();
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomQuery) query = NULL;
+  g_autoptr(GomCursor) cursor = NULL;
+  g_autoptr(DexFuture) rewind = NULL;
+  g_autoptr(DexFuture) next = NULL;
+
+  test_sqlite_init_with_sql (&context, "gom-cursor-iteration-XXXXXX",
+                             "CREATE VIEW numbers AS WITH RECURSIVE seq(n) AS ("
+                             " VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1000"
+                             ") SELECT n, n*2 AS twice FROM seq;"
+                             "CREATE VIEW broken AS SELECT 1 AS n UNION ALL SELECT 2"
+                             " UNION ALL SELECT 3 UNION ALL SELECT abs(-9223372036854775808);");
+
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+  query = test_sqlite_relation_query ("numbers", FALSE);
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+
+  for (int i = 1; i <= 1000; i++)
+    {
+      test_sqlite_next_id (cursor, i);
+      g_assert_cmpint (gom_cursor_get_column_int64 (cursor, 1), ==, i * 2);
+    }
+
+  for (int i = 0; i < 2; i++)
+    {
+      test_sqlite_expect_eof (cursor);
+    }
+
+  g_assert_true (dex_await_boolean (gom_cursor_move_relative (cursor, -1), &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (gom_cursor_get_column_int64 (cursor, 0), ==, 1000);
+  g_assert_true (dex_await_boolean (gom_cursor_move_absolute (cursor, 10), &error));
+  g_assert_no_error (error);
+  g_assert_true (dex_await_boolean (gom_cursor_next (cursor), &error));
+  g_assert_no_error (error);
+  g_assert_true (dex_await_boolean (gom_cursor_move_relative (cursor, 2), &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (gom_cursor_get_column_int64 (cursor, 0), ==, 14);
+  g_assert_true (dex_await_boolean (gom_cursor_next (cursor), &error));
+  g_assert_no_error (error);
+
+  rewind = gom_cursor_rewind (cursor);
+  next = gom_cursor_next (cursor);
+  g_assert_true (dex_await (g_steal_pointer (&rewind), &error));
+  g_assert_no_error (error);
+  g_assert_true (dex_await_boolean (g_steal_pointer (&next), &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (gom_cursor_get_column_int64 (cursor, 0), ==, 1);
+  g_assert_true (dex_await (gom_cursor_close (cursor), &error));
+  g_assert_no_error (error);
+  g_clear_object (&cursor);
+  g_clear_object (&query);
+
+  query = test_sqlite_relation_query ("broken", FALSE);
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+  for (int i = 1; i <= 3; i++)
+    {
+      test_sqlite_next_id (cursor, i);
+    }
+  test_sqlite_await_error (gom_cursor_next (cursor), G_IO_ERROR, G_IO_ERROR_FAILED);
+  g_assert_false (dex_await (gom_cursor_exhaust (cursor), &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
+}
+
+static void
+test_list_item_loading_changed (GomEntityListItem  *item,
+                                GParamSpec         *pspec,
+                                GomEntityListModel *model)
+{
+  g_autoptr(GomEntityListItem) other = g_list_model_get_item (G_LIST_MODEL (model), 1);
+
+  g_assert_nonnull (other);
+  g_assert_false (gom_entity_list_item_get_loading (other));
+}
+
+static void
+test_relations_entity_list_model_cancel (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GomRegistry) registry = test_relations_create_registry ();
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomQueryBuilder) builder = gom_query_builder_new ();
+  g_autoptr(GomQuery) query = NULL;
+  g_autoptr(GomEntityListModel) model = NULL;
+  g_autoptr(GomEntityListItem) item = NULL;
+  g_autoptr(DexTaskGroup) group = dex_task_group_new (DEX_TASK_GROUP_FLAGS_NONE);
+  g_autoptr(DexFuture) future = NULL;
+
+  test_sqlite_init_with_sql (&context, "gom-list-cancel-XXXXXX",
+                             "CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER, title TEXT);"
+                             "INSERT INTO books VALUES (1, 1, 'First'), (2, 1, 'Second');");
+
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+  gom_query_builder_set_target_entity_type (builder, TEST_RELATION_BOOK_TYPE);
+  query = gom_query_builder_build (builder, &error);
+  g_assert_no_error (error);
+
+  future = gom_repository_list_query (repository, query);
+  g_assert_true (dex_task_group_add (group, dex_ref (future)));
+  dex_task_group_cancel (group);
+  g_assert_false (dex_await (g_steal_pointer (&future), &error));
+  g_assert_nonnull (error);
+  g_clear_error (&error);
+
+  model = g_object_new (GOM_TYPE_ENTITY_LIST_MODEL,
+                        "repository", repository,
+                        "query", query,
+                        NULL);
+  g_assert_true (gom_entity_list_model_get_loading (model));
+  g_assert_true (dex_await (gom_entity_list_model_reload (model), &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (g_list_model_get_n_items (G_LIST_MODEL (model)), ==, 2);
+  g_clear_object (&model);
+
+  model = dex_await_object (gom_repository_list_query (repository, query), &error);
+  g_assert_no_error (error);
+  g_assert_cmpuint (g_list_model_get_n_items (G_LIST_MODEL (model)), ==, 2);
+  item = g_list_model_get_item (G_LIST_MODEL (model), 0);
+  g_signal_connect_object (item,
+                           "notify::loading",
+                           G_CALLBACK (test_list_item_loading_changed),
+                           model,
+                           0);
+  future = gom_entity_list_model_load_page (model, 0);
+  gom_entity_list_model_cancel (model);
+  gom_entity_list_model_cancel (model);
+  g_assert_false (gom_entity_list_item_get_loading (item));
+  g_assert_false (dex_await (g_steal_pointer (&future), &error));
+  g_assert_nonnull (error);
+  g_clear_error (&error);
+
+  test_sqlite_await_error (gom_entity_list_model_reload (model), G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  test_sqlite_await_error (gom_entity_list_model_load_page (model, 0), G_IO_ERROR, G_IO_ERROR_CANCELLED);
+
+  g_clear_object (&model);
+  model = dex_await_object (gom_repository_list_query (repository, query), &error);
+  g_assert_no_error (error);
+  future = gom_entity_list_model_reload (model);
+  gom_entity_list_model_cancel (model);
+  g_assert_false (dex_await (g_steal_pointer (&future), &error));
+  g_assert_nonnull (error);
+  g_assert_false (gom_entity_list_model_get_loading (model));
+}
+
+static void
 test_relations_entity_list_model_lazy_loading (void)
 {
   g_autoptr(GError) error = NULL;
@@ -1572,6 +2408,15 @@ main (int   argc,
   _g_test_add_func ("/Gom/Sqlite/relations-session-flush-relationship-change", test_relations_session_flush_relationship_change);
   _g_test_add_func ("/Gom/Sqlite/relations-query-model-refreshes-on-session-change", test_relations_query_model_refreshes_on_session_change);
   _g_test_add_func ("/Gom/Sqlite/entity-list-model/query-validation", test_relations_entity_list_model_query_validation);
+  _g_test_add_func ("/Gom/Sqlite/cancel-read", test_relations_cancel_sqlite_read);
+  _g_test_add_func ("/Gom/Sqlite/exhaust-cancelled-counted-cursor", test_relations_exhaust_cancelled_counted_cursor);
+  _g_test_add_func ("/Gom/Sqlite/cursor-blob-heap-limit", test_relations_cursor_blob_heap_limit);
+  _g_test_add_func ("/Gom/Sqlite/cursor-text-heap-limit", test_relations_cursor_text_heap_limit);
+  _g_test_add_func ("/Gom/Sqlite/cursor-discriminator-heap-limit", test_relations_cursor_discriminator_heap_limit);
+  _g_test_add_func ("/Gom/Sqlite/cursor-lock-timeout", test_relations_cursor_lock_timeout);
+  _g_test_add_func ("/Gom/Sqlite/cursor-utf16-blob", test_relations_cursor_utf16_blob);
+  _g_test_add_func ("/Gom/Sqlite/cursor-iteration", test_relations_cursor_iteration);
+  _g_test_add_func ("/Gom/Sqlite/entity-list-model/cancel", test_relations_entity_list_model_cancel);
   _g_test_add_func ("/Gom/Sqlite/entity-list-model/lazy-loading", test_relations_entity_list_model_lazy_loading);
   _g_test_add_func ("/Gom/Sqlite/entity-list-model/refreshes-snapshot", test_relations_entity_list_model_refreshes_snapshot);
   _g_test_add_func ("/Gom/Sqlite/entity-list-model/wrapper-outlives-model", test_relations_entity_list_model_wrapper_outlives_model);
