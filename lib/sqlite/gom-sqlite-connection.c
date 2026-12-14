@@ -99,6 +99,26 @@ gom_sqlite_connection_init (GomSqliteConnection *self)
 {
 }
 
+static void
+gom_sqlite_casefold_nfc (sqlite3_context  *context,
+                         int               argc,
+                         sqlite3_value   **argv)
+{
+  const char *text = (const char *)sqlite3_value_text (argv[0]);
+  g_autofree char *folded = NULL;
+  g_autofree char *normalized = NULL;
+
+  if (text == NULL)
+    {
+      sqlite3_result_null (context);
+      return;
+    }
+
+  folded = g_utf8_casefold (text, -1);
+  normalized = g_utf8_normalize (folded, -1, G_NORMALIZE_NFC);
+  sqlite3_result_text (context, normalized, -1, SQLITE_TRANSIENT);
+}
+
 static gboolean
 gom_sqlite_connection_configure (sqlite3     *db,
                                  const char  *synchronous_pragma,
@@ -107,6 +127,23 @@ gom_sqlite_connection_configure (sqlite3     *db,
                                  GError     **error)
 {
   g_assert (db != NULL);
+
+  if (sqlite3_create_function_v2 (db,
+                                  "gom_casefold_nfc",
+                                  1,
+                                  (SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS),
+                                  NULL,
+                                  gom_sqlite_casefold_nfc,
+                                  NULL,
+                                  NULL,
+                                  NULL) != SQLITE_OK)
+    {
+      g_set_error_literal (error,
+                           G_IO_ERROR,
+                           G_IO_ERROR_FAILED,
+                           "Failed to register Unicode normalization function");
+      return FALSE;
+    }
 
   /* Keep lock waiting in gom-sqlite-driver.c so errors and trace marks are consistent. */
   if (sqlite3_busy_timeout (db, GOM_SQLITE_BUSY_TIMEOUT_MS) != SQLITE_OK)

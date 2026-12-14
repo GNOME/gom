@@ -1910,9 +1910,39 @@ gom_sqlite_driver_create_fts_for_table (sqlite3        *db,
   g_autofree char *delete_trigger = NULL;
   g_autoptr(GString) sql = NULL;
   const char *table;
+  const GomPropertySpec * const *entity_properties;
+  guint n_properties;
+  gboolean trigram = FALSE;
+  gboolean ordinary = FALSE;
 
   g_assert (db != NULL);
   g_assert (GOM_IS_ENTITY_SPEC (entity));
+
+  entity_properties = gom_entity_spec_list_properties (entity, &n_properties);
+  for (guint i = 0; i < n_properties; i++)
+    {
+      guint flags = gom_property_spec_get_search_flags ((GomPropertySpec *)entity_properties[i]);
+
+      if (!(flags & GOM_SEARCH_INDEXED))
+        continue;
+
+      if (flags & GOM_SEARCH_TRIGRAM)
+        trigram = TRUE;
+      else
+        ordinary = TRUE;
+
+      if ((trigram &&
+           ordinary) ||
+          ((flags & GOM_SEARCH_TRIGRAM) &&
+           (flags & GOM_SEARCH_PREFIX)))
+        {
+          g_set_error_literal (error,
+                               G_IO_ERROR,
+                               G_IO_ERROR_INVALID_ARGUMENT,
+                               "Incompatible full-text tokenizers in one entity index");
+          return FALSE;
+        }
+    }
 
   table = gom_entity_spec_get_table (entity);
   fields = g_ptr_array_new_with_free_func (g_free);
@@ -1944,6 +1974,9 @@ gom_sqlite_driver_create_fts_for_table (sqlite3        *db,
     g_string_append (sql, quoted_table_literal);
     sqlite3_free (quoted_table_literal);
   }
+
+  if (trigram)
+    g_string_append (sql, ", tokenize='trigram case_sensitive 1'");
   g_string_append (sql, ", content_rowid='rowid')");
   if (!gom_sqlite_driver_exec_sql (db, sql->str, "create FTS table", error))
     return FALSE;

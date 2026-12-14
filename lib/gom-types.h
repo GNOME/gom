@@ -212,6 +212,7 @@ typedef enum _GomSearchMode
  * @GOM_SEARCH_PREFIX: Enable prefix matching for the property.
  * @GOM_SEARCH_CASE_FOLDED: Case-fold text before indexing.
  * @GOM_SEARCH_NORMALIZED: Normalize text before indexing.
+ * @GOM_SEARCH_TRIGRAM: Use trigram substring indexing (SQLite FTS5).
  *
  * Flags controlling how a property participates in full-text search.
  */
@@ -222,6 +223,7 @@ typedef enum _GomSearchFlags
   GOM_SEARCH_PREFIX      = 1 << 1,
   GOM_SEARCH_CASE_FOLDED = 1 << 2,
   GOM_SEARCH_NORMALIZED  = 1 << 3,
+  GOM_SEARCH_TRIGRAM     = 1 << 4,
 } GomSearchFlags;
 
 /**

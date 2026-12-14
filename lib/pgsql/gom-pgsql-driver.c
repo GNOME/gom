@@ -659,6 +659,23 @@ gom_pgsql_append_expression_with_context (GomExpression                    *expr
       GomExpression *query = _gom_search_expression_get_query (GOM_SEARCH_EXPRESSION (expression));
       GomSearchMode mode = _gom_search_expression_get_mode (GOM_SEARCH_EXPRESSION (expression));
 
+      if (context != NULL && context->entity != NULL && GOM_IS_FIELD_EXPRESSION (target))
+        {
+          const char *field = _gom_field_expression_get_field (GOM_FIELD_EXPRESSION (target));
+          const GomPropertySpec *property = _gom_entity_spec_lookup_property_by_name (context->entity, field);
+
+          if (property == NULL)
+            property = _gom_entity_spec_lookup_property_by_field (context->entity, field);
+
+          if (property != NULL &&
+              (gom_property_spec_get_search_flags ((GomPropertySpec *)property) & GOM_SEARCH_TRIGRAM))
+            {
+              g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                                   "PostgreSQL trigram search is not supported");
+              return FALSE;
+            }
+        }
+
       if (target == NULL || query == NULL)
         {
           g_set_error_literal (error,
@@ -1732,21 +1749,25 @@ gom_pgsql_parse_uri_list (GUri     *uri,
       g_ptr_array_add (names, g_strdup ("host"));
       g_ptr_array_add (values, g_strdup (host));
     }
+
   if (g_uri_get_port (uri) > 0)
     {
       g_ptr_array_add (names, g_strdup ("port"));
       g_ptr_array_add (values, g_strdup_printf ("%u", g_uri_get_port (uri)));
     }
+
   if (!gom_str_empty0 (user))
     {
       g_ptr_array_add (names, g_strdup ("user"));
       g_ptr_array_add (values, g_strdup (user));
     }
+
   if (!gom_str_empty0 (password))
     {
       g_ptr_array_add (names, g_strdup ("password"));
       g_ptr_array_add (values, g_strdup (password));
     }
+
   if (path != NULL && path[0] == '/' && path[1] != '\0')
     {
       g_autofree char *dbname = g_uri_unescape_string (path + 1, NULL);
