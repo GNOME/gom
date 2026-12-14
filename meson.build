@@ -31,7 +31,7 @@ libm_dep = cc.find_library('m', required: false)
 sysprof_dep = dependency('sysprof-capture-4', required: get_option('sysprof'))
 config_h.set10('HAVE_SYSPROF', sysprof_dep.found())
 
-dex_req_version = '1.2'
+dex_req_version = '1.3'
 dex_req = '>= @0@'.format(dex_req_version)
 dex_dep = dependency('libdex-1', version: dex_req)
 
