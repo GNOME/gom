@@ -1178,7 +1178,9 @@ gom_repository_list_entities (GomRepository *self,
  * @self: a [class@Gom.Repository]
  * @query: a [class@Gom.Query]
  *
- * Creates a lazy entity list model for @query.
+ * Creates a lazy entity list model for @query. The returned future owns
+ * the initial count. Once it resolves, use [method@Gom.EntityListModel.cancel]
+ * to stop paging and subsequent reloads.
  *
  * Returns: (transfer full): a [class@Dex.Future] that resolves to a
  *   [class@Gom.EntityListModel], or a rejected future on error
@@ -1196,7 +1198,7 @@ gom_repository_list_query (GomRepository *self,
   if (!(model = _gom_entity_list_model_new_repository (self, query, &error)))
     return dex_future_new_for_error (g_steal_pointer (&error));
 
-  return dex_future_new_take_object (g_steal_pointer (&model));
+  return _gom_entity_list_model_load_initial (model);
 }
 
 /**

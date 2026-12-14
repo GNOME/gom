@@ -31,5 +31,6 @@ GomEntityListModel *_gom_entity_list_model_new_session    (GomSession     *sessi
 GomEntityListModel *_gom_entity_list_model_new_repository (GomRepository  *repository,
                                                            GomQuery       *query,
                                                            GError        **error);
+DexFuture          *_gom_entity_list_model_load_initial   (GomEntityListModel  *self) G_GNUC_WARN_UNUSED_RESULT;
 
 G_END_DECLS

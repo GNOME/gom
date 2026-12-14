@@ -1140,13 +1140,6 @@ test_relations_query_model_refreshes_on_session_change (void)
 }
 
 static void
-test_relation_wait_for_item_load (GomEntityListItem *item)
-{
-  for (guint i = 0; i < 200 && gom_entity_list_item_get_loading (item); i++)
-    g_main_context_iteration (NULL, TRUE);
-}
-
-static void
 test_relations_entity_list_model_query_validation (void)
 {
   g_autoptr(GError) error = NULL;
@@ -1281,8 +1274,8 @@ test_relations_entity_list_model_lazy_loading (void)
   g_assert_true (first == second);
   g_assert_cmpuint (gom_entity_list_item_get_position (first), ==, 0);
 
-  if (gom_entity_list_item_dup_item (first) == NULL)
-    test_relation_wait_for_item_load (first);
+  g_assert_true (dex_await (gom_entity_list_model_load_page (model, 0), &error));
+  g_assert_no_error (error);
 
   g_assert_nonnull (gom_entity_list_item_dup_item (first));
   g_assert_false (gom_entity_list_item_get_loading (first));
@@ -1352,15 +1345,15 @@ test_relations_entity_list_model_refreshes_snapshot (void)
 
   first = g_list_model_get_item (G_LIST_MODEL (model), 0);
   g_assert_nonnull (first);
-  if (gom_entity_list_item_dup_item (first) == NULL)
-    test_relation_wait_for_item_load (first);
+  g_assert_true (dex_await (gom_entity_list_model_load_page (model, 0), &error));
+  g_assert_no_error (error);
   g_assert_nonnull (gom_entity_list_item_dup_item (first));
 
   second = g_list_model_get_item (G_LIST_MODEL (model), 1);
   g_assert_nonnull (second);
   deleted_book = gom_entity_list_item_dup_item (second);
-  if (deleted_book == NULL)
-    test_relation_wait_for_item_load (second);
+  g_assert_true (dex_await (gom_entity_list_model_load_page (model, 1), &error));
+  g_assert_no_error (error);
   deleted_book = gom_entity_list_item_dup_item (second);
   g_assert_nonnull (deleted_book);
 
@@ -1433,8 +1426,8 @@ test_relations_entity_list_model_wrapper_outlives_model (void)
   g_assert_no_error (error);
   wrapper = g_list_model_get_item (G_LIST_MODEL (model), 0);
   g_assert_nonnull (wrapper);
-  if (gom_entity_list_item_dup_item (wrapper) == NULL)
-    test_relation_wait_for_item_load (wrapper);
+  g_assert_true (dex_await (gom_entity_list_model_load_page (model, 0), &error));
+  g_assert_no_error (error);
   g_assert_nonnull (gom_entity_list_item_dup_item (wrapper));
 
   g_clear_object (&model);

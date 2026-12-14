@@ -43,6 +43,7 @@ typedef struct
   guint            index;
   guint64          generation;
   GListStore      *items;
+  DexFuture       *future;
   guint            loaded : 1;
   guint            loading : 1;
 } GomEntityListPage;
@@ -55,11 +56,14 @@ struct _GomEntityListModel
   GomQuery            *query;
   GHashTable          *wrappers;
   GHashTable          *pages;
+  DexTaskGroup        *tasks;
   DexFuture           *reload_future;
+  GError              *error;
   guint64              generation;
-  gulong               session_changed_handler;
   guint                n_items;
   guint                page_size;
+  guint                cancelled : 1;
+  guint                defer_initial_load : 1;
   guint                loading : 1;
   guint                refresh_pending : 1;
   GomEntityListSource  source : 1;
@@ -71,32 +75,32 @@ enum
   PROP_SESSION,
   PROP_REPOSITORY,
   PROP_QUERY,
+  PROP_DEFER_INITIAL_LOAD,
   PROP_LOADING,
+  PROP_ERROR,
   N_PROPS
 };
 
 static GParamSpec *properties[N_PROPS];
 
-static void       gom_entity_list_model_list_model_init     (GListModelInterface *iface);
-static void       gom_entity_list_model_finalize            (GObject             *object);
 static void       gom_entity_list_model_constructed         (GObject             *object);
+static void       gom_entity_list_model_finalize            (GObject             *object);
 static void       gom_entity_list_model_get_property        (GObject             *object,
                                                              guint                prop_id,
                                                              GValue              *value,
                                                              GParamSpec          *pspec);
+static void       gom_entity_list_model_invalidate_snapshot (GomEntityListModel  *self);
+static void       gom_entity_list_model_list_model_init     (GListModelInterface *iface);
+static void       gom_entity_list_model_queue_page          (GomEntityListModel  *self,
+                                                             guint                page_index);
+static DexFuture *gom_entity_list_model_request_reload      (GomEntityListModel  *self,
+                                                             gboolean             invalidate);
 static void       gom_entity_list_model_set_property        (GObject             *object,
                                                              guint                prop_id,
                                                              const GValue        *value,
                                                              GParamSpec          *pspec);
-static void       gom_entity_list_model_invalidate_snapshot (GomEntityListModel  *self);
-static DexFuture *gom_entity_list_model_request_reload      (GomEntityListModel  *self,
-                                                             gboolean             invalidate);
-static void       gom_entity_list_model_queue_page          (GomEntityListModel  *self,
-                                                             guint                page_index);
 
-G_DEFINE_TYPE_WITH_CODE (GomEntityListModel,
-                         gom_entity_list_model,
-                         G_TYPE_OBJECT,
+G_DEFINE_TYPE_WITH_CODE (GomEntityListModel, gom_entity_list_model, G_TYPE_OBJECT,
                          G_IMPLEMENT_INTERFACE (G_TYPE_LIST_MODEL, gom_entity_list_model_list_model_init))
 
 static GomEntityListPage *
@@ -113,6 +117,7 @@ static void
 gom_entity_list_page_free (GomEntityListPage *page)
 {
   g_clear_pointer (&page->items, g_object_unref);
+  dex_clear (&page->future);
   g_free (page);
 }
 
@@ -364,6 +369,11 @@ gom_entity_list_model_query_to_list_fiber (gpointer user_data)
 
   g_assert (GOM_IS_ENTITY_LIST_MODEL (self));
 
+  if (self->cancelled)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_CANCELLED,
+                                  "Model cancelled");
+
   generation = self->generation;
 
   query = gom_entity_list_model_dup_count_query (self);
@@ -397,8 +407,10 @@ gom_entity_list_model_query_to_list_fiber (gpointer user_data)
       new_n_items = gom_entity_list_model_get_visible_count (self, count);
     }
 
-  if (generation != self->generation)
-    goto complete;
+  if (self->cancelled || generation != self->generation)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_CANCELLED,
+                                  "Model cancelled");
 
   old_n_items = self->n_items;
   self->n_items = new_n_items;
@@ -408,14 +420,15 @@ gom_entity_list_model_query_to_list_fiber (gpointer user_data)
   if (self->n_items > 0)
     gom_entity_list_model_queue_page (self, 0);
 
-complete:
-  gom_entity_list_model_set_loading (self, FALSE);
   dex_clear (&self->reload_future);
+  gom_entity_list_model_set_loading (self, FALSE);
 
   if (self->refresh_pending)
     {
       self->refresh_pending = FALSE;
-      return gom_entity_list_model_request_reload (self, FALSE);
+      return dex_await (gom_entity_list_model_request_reload (self, FALSE), &error)
+        ? dex_future_new_for_object (self)
+        : dex_future_new_for_error (g_steal_pointer (&error));
     }
 
   return dex_future_new_take_object (g_object_ref (self));
@@ -424,15 +437,16 @@ fail:
   if (generation == self->generation)
     {
       gom_entity_list_model_clear_snapshot (self);
+      dex_clear (&self->reload_future);
       gom_entity_list_model_set_loading (self, FALSE);
     }
-
-  dex_clear (&self->reload_future);
 
   if (self->refresh_pending)
     {
       self->refresh_pending = FALSE;
-      return gom_entity_list_model_request_reload (self, FALSE);
+      return dex_await (gom_entity_list_model_request_reload (self, FALSE), &error)
+        ? dex_future_new_for_object (self)
+        : dex_future_new_for_error (g_steal_pointer (&error));
     }
 
   return dex_future_new_for_error (g_steal_pointer (&error));
@@ -467,8 +481,10 @@ gom_entity_list_model_page_fiber (gpointer user_data)
 
   generation = page->generation;
 
-  if (generation != self->generation)
-    goto complete;
+  if (self->cancelled || generation != self->generation)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_CANCELLED,
+                                  "Model cancelled");
 
   query = gom_entity_list_model_dup_page_query (self, page->index);
 
@@ -493,8 +509,10 @@ gom_entity_list_model_page_fiber (gpointer user_data)
         goto fail;
     }
 
-  if (generation != self->generation)
-    goto complete;
+  if (self->cancelled || generation != self->generation)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_CANCELLED,
+                                  "Model cancelled");
 
   page->items = G_LIST_STORE (g_object_ref (results));
   page->loaded = TRUE;
@@ -502,11 +520,21 @@ gom_entity_list_model_page_fiber (gpointer user_data)
 
   gom_entity_list_model_update_page_wrappers (self, page);
 
-complete:
   return dex_future_new_true ();
 
 fail:
+  if (self->cancelled)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_CANCELLED,
+                                  "Model cancelled");
+
+  if (generation != self->generation)
+    return dex_future_new_true ();
+
   page->loading = FALSE;
+  g_clear_error (&self->error);
+  self->error = g_error_copy (error);
+  g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_ERROR]);
 
   {
     guint start = page->index * self->page_size;
@@ -520,6 +548,11 @@ fail:
           _gom_entity_list_item_set_loading (wrapper, FALSE);
       }
   }
+
+  if (self->cancelled)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_CANCELLED,
+                                  "Model cancelled");
 
   if (generation != self->generation)
     return dex_future_new_true ();
@@ -536,7 +569,9 @@ gom_entity_list_model_queue_page (GomEntityListModel *self,
 
   g_return_if_fail (GOM_IS_ENTITY_LIST_MODEL (self));
 
-  if (page_index * self->page_size >= self->n_items)
+  if (self->cancelled ||
+      self->error != NULL ||
+      (guint64)page_index * self->page_size >= self->n_items)
     return;
 
   if (!(page = gom_entity_list_model_lookup_page (self, page_index)))
@@ -549,17 +584,18 @@ gom_entity_list_model_queue_page (GomEntityListModel *self,
     return;
 
   page->loading = TRUE;
-  gom_entity_list_model_page_started (self, page);
 
   task = g_new0 (GomEntityListPageTask, 1);
   task->self = g_object_ref (self);
   task->page = gom_entity_list_page_ref (page);
 
-  dex_future_disown (dex_scheduler_spawn (NULL,
-                                          0,
-                                          gom_entity_list_model_page_fiber,
-                                          task,
-                                          gom_entity_list_model_page_future_free));
+  page->future = dex_scheduler_spawn (NULL,
+                                      0,
+                                      gom_entity_list_model_page_fiber,
+                                      task,
+                                      gom_entity_list_model_page_future_free);
+  dex_task_group_add (self->tasks, dex_ref (page->future));
+  gom_entity_list_model_page_started (self, page);
 }
 
 static void
@@ -571,6 +607,20 @@ gom_entity_list_model_invalidate_snapshot (GomEntityListModel *self)
   gom_entity_list_model_clear_snapshot (self);
 }
 
+DexFuture *
+_gom_entity_list_model_load_initial (GomEntityListModel *self)
+{
+  g_assert (GOM_IS_ENTITY_LIST_MODEL (self));
+
+  gom_entity_list_model_set_loading (self, TRUE);
+
+  return dex_scheduler_spawn (NULL,
+                              0,
+                              gom_entity_list_model_query_to_list_fiber,
+                              g_object_ref (self),
+                              g_object_unref);
+}
+
 static DexFuture *
 gom_entity_list_model_request_reload (GomEntityListModel *self,
                                       gboolean            invalidate)
@@ -580,16 +630,23 @@ gom_entity_list_model_request_reload (GomEntityListModel *self,
 
   g_return_val_if_fail (GOM_IS_ENTITY_LIST_MODEL (self), NULL);
 
-  if (invalidate)
-    gom_entity_list_model_invalidate_snapshot (self);
+  if (self->cancelled)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_CANCELLED,
+                                  "Model cancelled");
 
-  if (self->loading)
+  if (invalidate && !self->loading)
     {
-      self->refresh_pending |= invalidate;
-      return self->reload_future ? dex_ref (self->reload_future) : NULL;
+      gom_entity_list_model_invalidate_snapshot (self);
+      if (self->cancelled)
+        return dex_future_new_reject (G_IO_ERROR,
+                                      G_IO_ERROR_CANCELLED,
+                                      "Model cancelled");
     }
 
-  gom_entity_list_model_set_loading (self, TRUE);
+  if (self->reload_future != NULL)
+    return dex_ref (self->reload_future);
+
   start_time = GOM_TRACE_BEGIN_MARK ();
 
   future = dex_scheduler_spawn (NULL,
@@ -598,7 +655,9 @@ gom_entity_list_model_request_reload (GomEntityListModel *self,
                                 g_object_ref (self),
                                 g_object_unref);
 
+  dex_task_group_add (self->tasks, dex_ref (future));
   dex_set_object (&self->reload_future, future);
+  gom_entity_list_model_set_loading (self, TRUE);
 
   return GOM_TRACE_MARKED_FUTURE (future,
                                   start_time,
@@ -610,8 +669,8 @@ gom_entity_list_model_request_reload (GomEntityListModel *self,
 }
 
 static void
-gom_entity_list_model_session_changed_cb (GomEntityListModel *self,
-                                          GomSession         *session)
+gom_entity_list_model_session_changed_cb (GomSession         *session,
+                                          GomEntityListModel *self)
 {
   g_assert (GOM_IS_ENTITY_LIST_MODEL (self));
   g_assert (GOM_IS_SESSION (session));
@@ -650,7 +709,9 @@ gom_entity_list_model_get_item_iface (GListModel *model,
   {
     GomEntityListPage *page = gom_entity_list_model_lookup_page (self, page_index);
 
-    if (page != NULL && page->loaded && page->items != NULL)
+    if (page != NULL &&
+        page->loaded &&
+        page->items != NULL)
       {
         guint row = position - (page_index * self->page_size);
 
@@ -664,7 +725,9 @@ gom_entity_list_model_get_item_iface (GListModel *model,
       }
     else
       {
-        _gom_entity_list_item_set_loading (wrapper, TRUE);
+        _gom_entity_list_item_set_loading (wrapper,
+                                           !self->cancelled &&
+                                           self->error == NULL);
         gom_entity_list_model_queue_page (self, page_index);
       }
   }
@@ -685,9 +748,8 @@ gom_entity_list_model_finalize (GObject *object)
 {
   GomEntityListModel *self = GOM_ENTITY_LIST_MODEL (object);
 
-  if (self->session != NULL && self->session_changed_handler != 0)
-    g_clear_signal_handler (&self->session_changed_handler, self->session);
-
+  dex_clear (&self->tasks);
+  g_clear_error (&self->error);
   g_clear_object (&self->session);
   g_clear_object (&self->repository);
   g_clear_object (&self->query);
@@ -718,6 +780,10 @@ gom_entity_list_model_get_property (GObject    *object,
 
     case PROP_QUERY:
       g_value_set_object (value, self->query);
+      break;
+
+    case PROP_ERROR:
+      g_value_set_boxed (value, self->error);
       break;
 
     case PROP_LOADING:
@@ -755,6 +821,10 @@ gom_entity_list_model_set_property (GObject      *object,
       g_set_object (&self->query, g_value_get_object (value));
       break;
 
+    case PROP_DEFER_INITIAL_LOAD:
+      self->defer_initial_load = g_value_get_boolean (value);
+      break;
+
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
     }
@@ -773,14 +843,16 @@ gom_entity_list_model_constructed (GObject *object)
     self->source = GOM_ENTITY_LIST_SOURCE_REPOSITORY;
 
   if (self->session != NULL)
-    self->session_changed_handler =
-      g_signal_connect_object (self->session,
-                               "changed",
-                               G_CALLBACK (gom_entity_list_model_session_changed_cb),
-                               self,
-                               G_CONNECT_SWAPPED);
+    g_signal_connect_object (self->session,
+                             "changed",
+                             G_CALLBACK (gom_entity_list_model_session_changed_cb),
+                             self,
+                             0);
 
-  gom_entity_list_model_request_reload (self, FALSE);
+  if (!self->defer_initial_load &&
+      (self->session != NULL ||
+       self->repository != NULL))
+    dex_unref (gom_entity_list_model_request_reload (self, FALSE));
 }
 
 static void
@@ -813,14 +885,30 @@ gom_entity_list_model_class_init (GomEntityListModelClass *klass)
                           FALSE,
                           (G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
 
+  properties[PROP_DEFER_INITIAL_LOAD] =
+    g_param_spec_boolean ("defer-initial-load", NULL, NULL,
+                          FALSE,
+                          (G_PARAM_WRITABLE |
+                           G_PARAM_CONSTRUCT_ONLY |
+                           G_PARAM_STATIC_STRINGS));
+
+  properties[PROP_ERROR] =
+    g_param_spec_boxed ("error", NULL, NULL,
+                        G_TYPE_ERROR,
+                        (G_PARAM_READABLE |
+                         G_PARAM_STATIC_STRINGS));
+
   g_object_class_install_properties (object_class, N_PROPS, properties);
 }
 
 static void
 gom_entity_list_model_init (GomEntityListModel *self)
 {
+  self->tasks = dex_task_group_new (DEX_TASK_GROUP_FLAGS_NONE);
   self->wrappers = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_object_unref);
-  self->pages = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL,
+  self->pages = g_hash_table_new_full (g_direct_hash,
+                                       g_direct_equal,
+                                       NULL,
                                        (GDestroyNotify)gom_entity_list_page_unref);
   self->page_size = GOM_ENTITY_LIST_DEFAULT_PAGE_SIZE;
 }
@@ -856,6 +944,7 @@ _gom_entity_list_model_new_repository (GomRepository  *repository,
   return g_object_new (GOM_TYPE_ENTITY_LIST_MODEL,
                        "repository", repository,
                        "query", query,
+                       "defer-initial-load", TRUE,
                        NULL);
 }
 
@@ -942,4 +1031,76 @@ gom_entity_list_model_dup_repository (GomEntityListModel *self)
     return g_object_ref (self->repository);
 
   return self->session ? gom_session_dup_repository (self->session) : NULL;
+}
+
+/**
+ * gom_entity_list_model_cancel:
+ * @self: a list model
+ *
+ * Cancels pending work and prevents additional requests. Cancellation is terminal.
+ */
+void
+gom_entity_list_model_cancel (GomEntityListModel *self)
+{
+  g_autoptr(GPtrArray) wrappers = NULL;
+
+  g_return_if_fail (GOM_IS_ENTITY_LIST_MODEL (self));
+
+  if (self->cancelled)
+    return;
+
+  self->cancelled = TRUE;
+  self->generation++;
+  self->refresh_pending = FALSE;
+  dex_task_group_cancel (self->tasks);
+  g_hash_table_remove_all (self->pages);
+  dex_clear (&self->reload_future);
+
+  /* A notify::loading handler may request another item and grow the table. */
+  wrappers = g_hash_table_get_values_as_ptr_array (self->wrappers);
+  for (guint i = 0; i < wrappers->len; i++)
+    _gom_entity_list_item_set_loading (g_ptr_array_index (wrappers, i), FALSE);
+
+  gom_entity_list_model_set_loading (self, FALSE);
+}
+
+/**
+ * gom_entity_list_model_load_page:
+ * @self: a list model
+ * @position: position of a row to load
+ *
+ * Loads the page containing @position. Repeated requests share the same future.
+ *
+ * Returns: (transfer full): a future resolving when the page is populated
+ */
+DexFuture *
+gom_entity_list_model_load_page (GomEntityListModel *self,
+                                 guint               position)
+{
+  GomEntityListPage *page;
+
+  dex_return_error_if_fail (GOM_IS_ENTITY_LIST_MODEL (self));
+
+  if (self->cancelled)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_CANCELLED,
+                                  "Model cancelled");
+
+  if (self->error != NULL)
+    return dex_future_new_for_error (g_error_copy (self->error));
+
+  if (position >= self->n_items)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_INVALID_ARGUMENT,
+                                  "Invalid position");
+
+  gom_entity_list_model_queue_page (self, position / self->page_size);
+  page = gom_entity_list_model_lookup_page (self, position / self->page_size);
+
+  if (page == NULL)
+    return dex_future_new_reject (G_IO_ERROR,
+                                  G_IO_ERROR_CANCELLED,
+                                  "Page invalidated");
+
+  return dex_ref (page->future);
 }

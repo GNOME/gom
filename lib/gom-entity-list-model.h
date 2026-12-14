@@ -37,6 +37,11 @@ DexFuture     *gom_entity_list_model_reload         (GomEntityListModel *self) G
 GOM_AVAILABLE_IN_ALL
 DexFuture     *gom_entity_list_model_refresh        (GomEntityListModel *self) G_GNUC_WARN_UNUSED_RESULT;
 GOM_AVAILABLE_IN_ALL
+void           gom_entity_list_model_cancel         (GomEntityListModel *self);
+GOM_AVAILABLE_IN_ALL
+DexFuture     *gom_entity_list_model_load_page      (GomEntityListModel *self,
+                                                     guint               position) G_GNUC_WARN_UNUSED_RESULT;
+GOM_AVAILABLE_IN_ALL
 gboolean       gom_entity_list_model_get_loading    (GomEntityListModel *self);
 GOM_AVAILABLE_IN_ALL
 GomQuery      *gom_entity_list_model_dup_query      (GomEntityListModel *self);
