@@ -178,7 +178,7 @@ gom_sqlite_lease_state_ensure_worker_locked (GomSqliteLeaseState  *state,
 
   if (thread == NULL)
     {
-      gom_sqlite_lease_state_unref (thread_state);
+      g_atomic_ref_count_dec (&thread_state->ref_count);
       g_clear_pointer (&state->queue, g_async_queue_unref);
       return FALSE;
     }
@@ -273,7 +273,7 @@ gom_sqlite_lease_ref_state (GomSqliteLease *self)
 void
 gom_sqlite_lease_state_unref (GomSqliteLeaseState *state)
 {
-  gboolean should_stop = FALSE;
+  gboolean should_free;
 
   g_return_if_fail (state != NULL);
 
@@ -284,14 +284,14 @@ gom_sqlite_lease_state_unref (GomSqliteLeaseState *state)
       state->queue != NULL)
     {
       state->disposed = TRUE;
-      should_stop = TRUE;
+      g_async_queue_push (state->queue, GOM_SQLITE_LEASE_STOP_MESSAGE);
     }
+
+  /* Serialize the stop check with releases from the caller and worker. */
+  should_free = g_atomic_ref_count_dec (&state->ref_count);
   g_mutex_unlock (&state->mutex);
 
-  if (should_stop)
-    g_async_queue_push (state->queue, GOM_SQLITE_LEASE_STOP_MESSAGE);
-
-  if (g_atomic_ref_count_dec (&state->ref_count))
+  if (should_free)
     gom_sqlite_lease_state_free (state);
 }
 
