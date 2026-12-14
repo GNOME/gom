@@ -168,7 +168,7 @@ typedef struct
   GomQuery            *query;
   GomRepository       *repository;
   GomCursorFlags       flags;
-  guint                transaction_active : 1;
+  GomSession          *session;
 } GomSqliteQueryTask;
 
 typedef struct
@@ -176,6 +176,7 @@ typedef struct
   GomQuery       *query;
   GomRepository  *repository;
   GomCursorFlags  flags;
+  GomSqlitePool  *pool;
 } GomSqliteQueryRequest;
 
 typedef struct
@@ -293,7 +294,8 @@ static char      *gom_sqlite_driver_resolve_target_relation        (GomRegistry 
                                                                     const char                        *operation_name,
                                                                     const GomEntitySpec              **out_entity,
                                                                     GError                           **error);
-static DexFuture *gom_sqlite_driver_query_thread                   (gpointer                           user_data);
+static DexFuture *gom_sqlite_driver_query_thread                   (gpointer                           user_data,
+                                                                    GCancellable                      *cancellable);
 static DexFuture *gom_sqlite_driver_mutate_thread                  (gpointer                           user_data);
 static DexFuture *gom_sqlite_driver_begin_session_thread           (gpointer                           user_data);
 static DexFuture *gom_sqlite_driver_mutate_cb                      (DexFuture                         *completed,
@@ -346,6 +348,7 @@ gom_sqlite_query_task_free (gpointer data)
     gom_sqlite_lease_state_unref (task->lease_state);
   g_clear_object (&task->query);
   g_clear_object (&task->repository);
+  g_clear_object (&task->session);
   g_free (task);
 }
 
@@ -356,6 +359,7 @@ gom_sqlite_query_request_free (gpointer data)
 
   g_clear_object (&request->query);
   g_clear_object (&request->repository);
+  g_clear_object (&request->pool);
   g_free (request);
 }
 
@@ -364,7 +368,7 @@ gom_sqlite_driver_query_on_lease (GomSqliteLeaseState *lease_state,
                                   GomRepository       *repository,
                                   GomQuery            *query,
                                   GomCursorFlags       flags,
-                                  gboolean             transaction_active)
+                                  GomSession          *session)
 {
   GomSqliteQueryTask *task;
 
@@ -377,13 +381,13 @@ gom_sqlite_driver_query_on_lease (GomSqliteLeaseState *lease_state,
   task->query = g_object_ref (query);
   task->repository = g_object_ref (repository);
   task->flags = flags;
-  task->transaction_active = !!transaction_active;
+  g_set_object (&task->session, session);
 
-  return gom_sqlite_lease_state_invoke (lease_state,
-                                        "[gom-sqlite-query]",
-                                        gom_sqlite_driver_query_thread,
-                                        task,
-                                        gom_sqlite_query_task_free);
+  return gom_sqlite_lease_state_invoke_read (lease_state,
+                                             "[gom-sqlite-query]",
+                                             gom_sqlite_driver_query_thread,
+                                             task,
+                                             gom_sqlite_query_task_free);
 }
 
 static void
@@ -1188,10 +1192,11 @@ gom_sqlite_driver_set_lock_error (sqlite3     *db,
                sqlite3_errmsg (db));
 }
 
-int
-gom_sqlite_driver_step (sqlite3_stmt  *stmt,
-                        const char    *action,
-                        GError       **error)
+static int
+gom_sqlite_driver_step_with_retry (sqlite3_stmt  *stmt,
+                                   const char    *action,
+                                   GCancellable  *cancellable,
+                                   GError       **error)
 {
   sqlite3 *db;
   gint64 deadline;
@@ -1205,6 +1210,9 @@ gom_sqlite_driver_step (sqlite3_stmt  *stmt,
 
   for (guint attempt = 0;; attempt++)
     {
+      if (cancellable != NULL && g_cancellable_is_cancelled (cancellable))
+        return SQLITE_INTERRUPT;
+
       rc = sqlite3_step (stmt);
       if (!gom_sqlite_driver_result_is_lock_contention (rc))
         return rc;
@@ -1214,6 +1222,43 @@ gom_sqlite_driver_step (sqlite3_stmt  *stmt,
     }
 
   gom_sqlite_driver_set_lock_error (db, action, GOM_SQLITE_LOCK_RETRY_TIMEOUT_MS, error);
+  return rc;
+}
+
+int
+gom_sqlite_driver_step (sqlite3_stmt  *stmt,
+                        const char    *action,
+                        GError       **error)
+{
+  return gom_sqlite_driver_step_with_retry (stmt, action, NULL, error);
+}
+
+static int
+gom_sqlite_cancel_progress (gpointer data)
+{
+  return g_cancellable_is_cancelled (data);
+}
+
+int
+gom_sqlite_driver_step_cancellable (sqlite3_stmt  *stmt,
+                                    const char    *operation,
+                                    GCancellable  *cancellable,
+                                    GError       **error)
+{
+  sqlite3 *db = sqlite3_db_handle (stmt);
+  int rc;
+
+  sqlite3_progress_handler (db, 1000, gom_sqlite_cancel_progress, cancellable);
+  rc = gom_sqlite_driver_step_with_retry (stmt, operation, cancellable, error);
+  sqlite3_progress_handler (db, 0, NULL, NULL);
+
+  if (g_cancellable_is_cancelled (cancellable))
+    {
+      g_clear_error (error);
+      g_cancellable_set_error_if_cancelled (cancellable, error);
+      return SQLITE_INTERRUPT;
+    }
+
   return rc;
 }
 
@@ -3961,7 +4006,8 @@ gom_sqlite_driver_build_query_sql (GomQuery                          *query,
 }
 
 static DexFuture *
-gom_sqlite_driver_query_thread (gpointer user_data)
+gom_sqlite_driver_query_thread (gpointer      user_data,
+                                GCancellable *cancellable)
 {
   GomSqliteQueryTask *task = user_data;
   g_autoptr(GString) sql = NULL;
@@ -3970,6 +4016,7 @@ gom_sqlite_driver_query_thread (gpointer user_data)
   g_autoptr(GomSqliteStatement) statement = NULL;
   g_autoptr(GPtrArray) bindings = NULL;
   g_autoptr(GPtrArray) count_bindings = NULL;
+  GomSqliteCursor *cursor;
   GomSqliteConnection *connection;
   GomExpression *filter;
   GomExpression *group_filter;
@@ -4000,6 +4047,7 @@ gom_sqlite_driver_query_thread (gpointer user_data)
   g_assert (task->lease_state != NULL);
   g_assert (GOM_IS_QUERY (task->query));
   g_assert (GOM_IS_REPOSITORY (task->repository));
+
   registry = _gom_repository_get_registry (task->repository);
 
   GOM_TRACE_MARK ("Query", "plan", "backend=sqlite flags=%u", task->flags);
@@ -4074,7 +4122,7 @@ gom_sqlite_driver_query_thread (gpointer user_data)
       connection = gom_sqlite_lease_state_get_connection (task->lease_state);
       db = gom_sqlite_connection_get_native (connection);
 
-      if (!task->transaction_active)
+      if (task->session == NULL)
         {
           if (!gom_sqlite_driver_exec_sql (db, "BEGIN", "begin query transaction", &error))
             {
@@ -4091,7 +4139,9 @@ gom_sqlite_driver_query_thread (gpointer user_data)
                                       &error);
       if (rc != SQLITE_OK)
         {
-          gom_sqlite_driver_exec_sql (db, "ROLLBACK", "rollback query transaction", NULL);
+          if (owns_transaction)
+            gom_sqlite_driver_exec_sql (db, "ROLLBACK", "rollback query transaction", NULL);
+
           if (error != NULL)
             return dex_future_new_for_error (g_steal_pointer (&error));
 
@@ -4109,12 +4159,17 @@ gom_sqlite_driver_query_thread (gpointer user_data)
                                              &error))
             {
               sqlite3_finalize (count_stmt);
-              gom_sqlite_driver_exec_sql (db, "ROLLBACK", "rollback query transaction", NULL);
+              if (owns_transaction)
+                gom_sqlite_driver_exec_sql (db, "ROLLBACK", "rollback query transaction", NULL);
               return dex_future_new_for_error (g_steal_pointer (&error));
             }
         }
 
-      rc = gom_sqlite_driver_step (count_stmt, "step count statement", &error);
+      rc = gom_sqlite_driver_step_cancellable (count_stmt,
+                                               "step count statement",
+                                               cancellable,
+                                               &error);
+
       if (rc == SQLITE_ROW)
         {
           count = (guint64)sqlite3_column_int64 (count_stmt, 0);
@@ -4123,7 +4178,9 @@ gom_sqlite_driver_query_thread (gpointer user_data)
       else
         {
           sqlite3_finalize (count_stmt);
-          gom_sqlite_driver_exec_sql (db, "ROLLBACK", "rollback query transaction", NULL);
+          if (owns_transaction)
+            gom_sqlite_driver_exec_sql (db, "ROLLBACK", "rollback query transaction", NULL);
+
           if (error != NULL)
             return dex_future_new_for_error (g_steal_pointer (&error));
 
@@ -4169,6 +4226,7 @@ gom_sqlite_driver_query_thread (gpointer user_data)
         {
           gom_sqlite_driver_exec_sql (db, "ROLLBACK", "rollback query transaction", NULL);
         }
+
       if (error != NULL)
         return dex_future_new_for_error (g_steal_pointer (&error));
 
@@ -4198,53 +4256,44 @@ gom_sqlite_driver_query_thread (gpointer user_data)
                       "backend=sqlite relation=%s rows=%s",
                       base_relation,
                       has_count ? "counted" : "streaming");
-  return dex_future_new_take_object (gom_sqlite_cursor_new (statement,
-                                                            task->repository,
-                                                            g_string_free (g_steal_pointer (&sql), FALSE),
-                                                            count,
-                                                            has_count,
-                                                            owns_transaction && !task->transaction_active,
-                                                            entity_type));
+  cursor = gom_sqlite_cursor_new (statement,
+                                  task->repository,
+                                  g_string_free (g_steal_pointer (&sql), FALSE),
+                                  count,
+                                  has_count,
+                                  owns_transaction,
+                                  entity_type);
+  _gom_cursor_set_session (GOM_CURSOR (cursor), task->session);
+  return dex_future_new_take_object (cursor);
 }
 
 static DexFuture *
-gom_sqlite_driver_query_cb (DexFuture *completed,
-                            gpointer   user_data)
+gom_sqlite_driver_query_fiber (gpointer data)
 {
-  GomSqliteQueryRequest *request = user_data;
-  g_autoptr(GomRepository) repository = NULL;
-  g_autoptr(GomQuery) query = NULL;
+  GomSqliteQueryRequest *request = data;
+  g_autoptr(GomSqliteLease) lease = NULL;
   g_autoptr(GError) error = NULL;
-  const GValue *value;
-  GomSqliteLease *lease;
   GomSqliteLeaseState *lease_state;
+  DexFuture *read;
+  GomCursor *cursor;
 
-  g_assert (DEX_IS_FUTURE (completed));
-  g_assert (request != NULL);
-  g_assert (GOM_IS_QUERY (request->query));
-
-  repository = g_steal_pointer (&request->repository);
-  query = g_steal_pointer (&request->query);
-
-  if (!(value = dex_future_get_value (completed, &error)))
+  if (!(lease = dex_await_object (gom_sqlite_pool_acquire (request->pool), &error)))
     return dex_future_new_for_error (g_steal_pointer (&error));
 
-  g_assert (G_VALUE_HOLDS (value, GOM_TYPE_SQLITE_LEASE));
-
-  lease = g_value_get_object (value);
   lease_state = gom_sqlite_lease_ref_state (lease);
-  {
-    DexFuture *future = gom_sqlite_driver_query_on_lease (lease_state,
-                                                          repository,
-                                                          query,
-                                                          request->flags,
-                                                          FALSE);
+  read = gom_sqlite_driver_query_on_lease (lease_state,
+                                           request->repository,
+                                           request->query,
+                                           request->flags,
+                                           NULL);
+  g_object_run_dispose (G_OBJECT (lease));
+  g_clear_object (&lease);
+  gom_sqlite_lease_state_unref (lease_state);
 
-    /* The cursor owns the lease state through its statement after this point. */
-    g_object_run_dispose (G_OBJECT (lease));
-    gom_sqlite_lease_state_unref (lease_state);
-    return future;
-  }
+  if (!(cursor = dex_await_object (read, &error)))
+    return dex_future_new_for_error (g_steal_pointer (&error));
+
+  return dex_future_new_take_object (cursor);
 }
 
 static DexFuture *
@@ -4254,6 +4303,7 @@ gom_sqlite_driver_query (GomDriver      *driver,
                          GomCursorFlags  flags)
 {
   GomSqliteDriver *self = GOM_SQLITE_DRIVER (driver);
+  g_autoptr(DexScheduler) scheduler = NULL;
   GomSqliteQueryRequest *request;
 
   g_assert (GOM_IS_REPOSITORY (repository));
@@ -4263,11 +4313,14 @@ gom_sqlite_driver_query (GomDriver      *driver,
   request->query = g_object_ref (query);
   request->repository = g_object_ref (repository);
   request->flags = flags;
+  request->pool = g_object_ref (self->pool);
 
-  return dex_future_finally (gom_sqlite_pool_acquire (self->pool),
-                             gom_sqlite_driver_query_cb,
-                             request,
-                             gom_sqlite_query_request_free);
+  scheduler = dex_scheduler_ref_thread_default ();
+  return dex_scheduler_spawn (scheduler,
+                              0,
+                              gom_sqlite_driver_query_fiber,
+                              request,
+                              gom_sqlite_query_request_free);
 }
 
 static DexFuture *

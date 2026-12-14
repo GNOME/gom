@@ -91,7 +91,7 @@ DexFuture          *gom_repository_new_with_coordinator     (GomDriver          
                                                              GomSyncCoordinator    *coordinator) G_GNUC_WARN_UNUSED_RESULT;
 GOM_AVAILABLE_IN_ALL
 DexFuture          *gom_repository_query                    (GomRepository         *self,
-                                                             GomQuery              *query);
+                                                             GomQuery              *query) G_GNUC_WARN_UNUSED_RESULT;
 GOM_AVAILABLE_IN_ALL
 void                gom_repository_register_entity_type     (GomRepository         *self,
                                                              GType                  entity_type);

@@ -33,25 +33,29 @@ G_BEGIN_DECLS
 
 G_DECLARE_FINAL_TYPE (GomSqliteDriver, gom_sqlite_driver, GOM, SQLITE_DRIVER, GomDriver)
 
-gboolean   gom_sqlite_driver_exec_sql        (sqlite3              *db,
-                                              const char           *sql,
-                                              const char           *action,
-                                              GError              **error);
-gboolean   gom_sqlite_driver_configure_wal   (sqlite3              *db,
-                                              GError              **error);
-int        gom_sqlite_driver_step            (sqlite3_stmt         *stmt,
-                                              const char           *action,
-                                              GError              **error);
-GomDriver *_gom_sqlite_driver_new            (const char           *uri,
-                                              GomDriverOptions     *options,
-                                              GError              **error);
-DexFuture *gom_sqlite_driver_query_on_lease  (GomSqliteLeaseState  *lease_state,
-                                              GomRepository        *repository,
-                                              GomQuery             *query,
-                                              GomCursorFlags        flags,
-                                              gboolean              transaction_active) G_GNUC_WARN_UNUSED_RESULT;
-DexFuture *gom_sqlite_driver_mutate_on_lease (GomSqliteLeaseState  *lease_state,
-                                              GomRegistry          *registry,
-                                              GomMutation          *mutation) G_GNUC_WARN_UNUSED_RESULT;
+gboolean   gom_sqlite_driver_exec_sql         (sqlite3              *db,
+                                               const char           *sql,
+                                               const char           *action,
+                                               GError              **error);
+gboolean   gom_sqlite_driver_configure_wal    (sqlite3              *db,
+                                               GError              **error);
+int        gom_sqlite_driver_step             (sqlite3_stmt         *stmt,
+                                               const char           *action,
+                                               GError              **error);
+GomDriver *_gom_sqlite_driver_new             (const char           *uri,
+                                               GomDriverOptions     *options,
+                                               GError              **error);
+DexFuture *gom_sqlite_driver_query_on_lease   (GomSqliteLeaseState  *lease_state,
+                                               GomRepository        *repository,
+                                               GomQuery             *query,
+                                               GomCursorFlags        flags,
+                                               GomSession           *session) G_GNUC_WARN_UNUSED_RESULT;
+DexFuture *gom_sqlite_driver_mutate_on_lease  (GomSqliteLeaseState  *lease_state,
+                                               GomRegistry          *registry,
+                                               GomMutation          *mutation) G_GNUC_WARN_UNUSED_RESULT;
+int        gom_sqlite_driver_step_cancellable (sqlite3_stmt         *stmt,
+                                               const char           *operation,
+                                               GCancellable         *cancellable,
+                                               GError              **error);
 
 G_END_DECLS

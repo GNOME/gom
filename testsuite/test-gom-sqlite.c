@@ -520,6 +520,59 @@ test_insert_item_set_property (GObject      *object,
     }
 }
 
+static GomEntity *
+test_insert_item_materialize (GomEntityClass      *klass,
+                              GomCursor           *cursor,
+                              const char * const  *property_names,
+                              const GValue        *property_values,
+                              guint                n_properties,
+                              GError             **error)
+{
+  GomCursor *blocker = g_object_steal_data (G_OBJECT (cursor), "gom-test-cursor-blocker");
+
+  if (blocker != NULL)
+    {
+      g_autoptr(DexPromise) started = dex_promise_new ();
+      g_autoptr(DexTaskGroup) blocker_group = dex_task_group_new (DEX_TASK_GROUP_FLAGS_NONE);
+      g_autoptr(DexTaskGroup) read_group = dex_task_group_new (DEX_TASK_GROUP_FLAGS_NONE);
+      g_autoptr(DexFuture) close = NULL;
+      g_autoptr(DexFuture) next = NULL;
+
+      g_object_set_data_full (G_OBJECT (blocker),
+                              "gom-test-sqlite-step-started",
+                              dex_ref (started),
+                              dex_unref);
+      g_assert_true (dex_task_group_add (blocker_group, gom_cursor_next (blocker)));
+      g_assert_true (dex_await (dex_future_with_timeout_seconds (dex_ref (started), 5), error));
+      g_assert_no_error (*error);
+
+      close = gom_cursor_close (cursor);
+      g_assert_true (dex_task_group_add (read_group, gom_cursor_next (cursor)));
+      dex_task_group_cancel (read_group);
+
+      next = gom_cursor_next (cursor);
+      g_assert_true (dex_future_is_pending (close));
+      g_assert_true (dex_future_is_pending (next));
+
+      dex_task_group_cancel (blocker_group);
+      g_assert_true (dex_await (g_steal_pointer (&close), error));
+      g_assert_no_error (*error);
+      g_assert_false (dex_await_boolean (g_steal_pointer (&next), error));
+      g_assert_no_error (*error);
+    }
+
+  if (g_object_get_data (G_OBJECT (cursor), "close-during-materialize") &&
+      !dex_await (gom_cursor_close (cursor), error))
+    return NULL;
+
+  return GOM_ENTITY_CLASS (test_insert_item_parent_class)->materialize (klass,
+                                                                        cursor,
+                                                                        property_names,
+                                                                        property_values,
+                                                                        n_properties,
+                                                                        error);
+}
+
 static void
 test_insert_item_class_init (TestInsertItemClass *klass)
 {
@@ -529,6 +582,7 @@ test_insert_item_class_init (TestInsertItemClass *klass)
   object_class->finalize = test_insert_item_finalize;
   object_class->set_property = test_insert_item_set_property;
   object_class->get_property = test_insert_item_get_property;
+  entity_class->materialize = test_insert_item_materialize;
 
   test_insert_item_properties[TEST_INSERT_ITEM_PROP_NAME] =
     g_param_spec_string ("name", NULL, NULL,
@@ -1711,6 +1765,8 @@ test_materialize_item_to_bytes (const GValue  *value,
   return g_bytes_new (str, strlen (str));
 }
 
+static GomCursor *test_materialize_cursor_to_close;
+
 static gboolean
 test_materialize_item_from_bytes (GBytes    *bytes,
                                   GValue    *value,
@@ -1719,6 +1775,14 @@ test_materialize_item_from_bytes (GBytes    *bytes,
 {
   gsize size = 0;
   const char *data = NULL;
+
+  if (test_materialize_cursor_to_close != NULL)
+    {
+      GomCursor *cursor = g_steal_pointer (&test_materialize_cursor_to_close);
+
+      if (!dex_await (gom_cursor_close (cursor), error))
+        return FALSE;
+    }
 
   g_value_init (value, G_TYPE_STRING);
 
@@ -3084,17 +3148,19 @@ test_sqlite_cursor_move (void)
   g_assert_no_error (error);
   test_sqlite_open (context.db_path, &db);
   test_sqlite_exec_ok (db,
+                       "PRAGMA encoding = 'UTF-16LE';"
                        "CREATE TABLE items ("
                        "  id INTEGER PRIMARY KEY, "
                        "  name TEXT NOT NULL, "
                        "  active INTEGER NOT NULL DEFAULT 0, "
                        "  score REAL NOT NULL DEFAULT 0, "
-                       "  note TEXT"
+                       "  note TEXT, "
+                       "  payload BLOB"
                        ");"
-                       "INSERT INTO items (name, active, score, note) VALUES "
-                       "('alpha', 1, 3.5, 'first'), "
-                       "('beta', 0, 2.25, NULL), "
-                       "('gamma', 1, 7.75, 'third')"
+                       "INSERT INTO items (name, active, score, note, payload) VALUES "
+                       "('alpha', 1, 3.5, 'first', x'610000006200'), "
+                       "('beta', 0, 2.25, NULL, x''), "
+                       "('gamma', 1, 7.75, 'third', x'610062006300')"
   );
   test_sqlite_close (db);
   db = NULL;
@@ -3115,7 +3181,7 @@ test_sqlite_cursor_move (void)
   cursor = dex_await_object (gom_repository_query (repository, query), &error);
   g_assert_no_error (error);
   g_assert_true (GOM_IS_CURSOR (cursor));
-  g_assert_cmpuint (gom_cursor_get_n_columns (cursor), ==, 5);
+  g_assert_cmpuint (gom_cursor_get_n_columns (cursor), ==, 6);
   g_assert_cmpstr (gom_cursor_get_column_name (cursor, 0), ==, "id");
   g_assert_null (gom_cursor_get_column_name (cursor, 99));
   g_assert_cmpint (gom_cursor_get_capabilities (cursor) & GOM_CURSOR_CAPABILITIES_ABSOLUTE, !=, 0);
@@ -3133,6 +3199,19 @@ test_sqlite_cursor_move (void)
   g_assert_cmpstr (g_value_get_string (&value), ==, "alpha");
   g_value_unset (&value);
 
+  {
+    g_autoptr(GBytes) bytes = gom_cursor_dup_column_bytes (cursor, 5);
+    gsize size;
+    const void *data;
+
+    g_assert_nonnull (bytes);
+    data = g_bytes_get_data (bytes, &size);
+    g_assert_cmpmem (data, size, "a\0\0\0b\0", 6);
+    g_assert_cmpstr (gom_cursor_get_column_string (cursor, 5), ==, "a");
+    g_assert_cmpstr (gom_cursor_get_column_string (cursor, 5), ==, "a");
+    g_assert_cmpmem (data, size, "a\0\0\0b\0", 6);
+  }
+
   g_assert_true (dex_await_boolean (gom_cursor_move_relative (cursor, 0), &error));
   g_assert_no_error (error);
   g_assert_cmpstr (gom_cursor_get_column_string (cursor, 1), ==, "alpha");
@@ -3140,6 +3219,7 @@ test_sqlite_cursor_move (void)
   g_assert_true (dex_await_boolean (gom_cursor_move_absolute (cursor, 2), &error));
   g_assert_no_error (error);
   g_assert_cmpstr (gom_cursor_get_column_string (cursor, 1), ==, "gamma");
+  g_assert_cmpstr (gom_cursor_get_column_string (cursor, 5), ==, "abc");
 
   g_assert_false (dex_await_boolean (gom_cursor_move_absolute (cursor, G_MAXUINT64), &error));
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
@@ -3151,6 +3231,7 @@ test_sqlite_cursor_move (void)
   g_assert_false (gom_cursor_get_column_boolean (cursor, 2));
   g_assert_cmpfloat (gom_cursor_get_column_double (cursor, 3), ==, 2.25);
   g_assert_true (gom_cursor_get_column_null (cursor, 4));
+  g_assert_cmpstr (gom_cursor_get_column_string (cursor, 5), ==, "");
 
   g_assert_true (dex_await (gom_cursor_rewind (cursor), &error));
   g_assert_no_error (error);
@@ -3367,12 +3448,15 @@ test_sqlite_cursor_materialize_after_close (void)
   g_assert_true (dex_await_boolean (gom_cursor_next (cursor), &error));
   g_assert_no_error (error);
 
+  g_clear_object (&repository);
+  g_object_set_data (G_OBJECT (cursor), "close-during-materialize", GINT_TO_POINTER (TRUE));
   entity = gom_cursor_materialize (cursor, &error);
   g_assert_no_error (error);
   g_assert_true (GOM_IS_ENTITY (entity));
+  repository = gom_entity_dup_repository (entity);
+  g_assert_true (GOM_IS_REPOSITORY (repository));
 
-  g_assert_true (dex_await (gom_cursor_close (cursor), &error));
-  g_assert_no_error (error);
+  g_assert_cmpuint (gom_cursor_get_n_columns (cursor), ==, 0);
   g_assert_null (gom_cursor_materialize (cursor, &error));
   g_assert_no_error (error);
 
@@ -3387,6 +3471,58 @@ test_sqlite_cursor_materialize_after_close (void)
   g_assert_no_error (error);
   g_assert_null (gom_cursor_materialize (cursor, &error));
   g_assert_no_error (error);
+}
+
+static void
+test_sqlite_cursor_buffered_read_after_close (void)
+{
+  g_auto(TestSqliteContext) context = { 0 };
+  g_autoptr(GomRepository) repository = NULL;
+  g_autoptr(GomRegistry) registry = NULL;
+  g_autoptr(GomSession) session = NULL;
+  g_autoptr(GomQueryBuilder) builder = gom_query_builder_new ();
+  g_autoptr(GomQueryBuilder) slow_builder = gom_query_builder_new ();
+  g_autoptr(GomQuery) query = NULL;
+  g_autoptr(GomQuery) slow_query = NULL;
+  g_autoptr(GomCursor) cursor = NULL;
+  g_autoptr(GomCursor) blocker = NULL;
+  g_autoptr(GListModel) model = NULL;
+  g_autoptr(GError) error = NULL;
+  sqlite3 *db = NULL;
+
+  g_assert_true (test_sqlite_context_init (&context, "gom-sqlite-test-XXXXXX", &error));
+  g_assert_no_error (error);
+  test_sqlite_open (context.db_path, &db);
+  test_sqlite_exec_ok (db,
+                       "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                       "INSERT INTO items (name) VALUES ('alpha'), ('beta');"
+                       "CREATE VIEW slow_read AS WITH RECURSIVE seq(n) AS ("
+                       " VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<100000000"
+                       ") SELECT sum(n) AS total FROM seq;");
+  test_sqlite_close (db);
+
+  registry = test_sqlite_create_registry ();
+  repository = test_sqlite_context_create_repository (&context, registry, &error);
+  g_assert_no_error (error);
+  session = dex_await_object (gom_repository_begin_session (repository), &error);
+  g_assert_no_error (error);
+
+  gom_query_builder_set_target_entity_type (builder, test_insert_item_get_type ());
+  query = gom_query_builder_build (builder, &error);
+  g_assert_no_error (error);
+  gom_query_builder_set_target_relation (slow_builder, "slow_read");
+  slow_query = gom_query_builder_build (slow_builder, &error);
+  g_assert_no_error (error);
+
+  blocker = dex_await_object (gom_session_query (session, slow_query), &error);
+  g_assert_no_error (error);
+  cursor = dex_await_object (gom_session_query (session, query), &error);
+  g_assert_no_error (error);
+
+  g_object_set_data (G_OBJECT (cursor), "gom-test-cursor-blocker", blocker);
+  model = dex_await_object (gom_cursor_exhaust_to_list (cursor), &error);
+  g_assert_no_error (error);
+  g_assert_cmpuint (g_list_model_get_n_items (model), ==, 1);
 }
 
 static void
@@ -3645,6 +3781,14 @@ test_sqlite_cursor_materialize (void)
   g_assert_false (dex_await_boolean (gom_cursor_next (cursor), &error));
   g_assert_no_error (error);
 
+  g_clear_object (&cursor);
+  cursor = dex_await_object (gom_repository_query (repository, query), &error);
+  g_assert_no_error (error);
+
+  test_materialize_cursor_to_close = cursor;
+  g_assert_null (dex_await_object (gom_cursor_exhaust_to_list (cursor), &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
+  g_assert_null (test_materialize_cursor_to_close);
 }
 
 static void
@@ -5676,6 +5820,7 @@ test_sqlite_cursor_snapshot (void)
       cursor_data = g_bytes_get_data (cursor_bytes, &cursor_size);
       g_assert_cmpuint (cursor_size, ==, strlen (payload));
       g_assert_cmpmem (cursor_data, cursor_size, payload, strlen (payload));
+      g_assert_cmpstr (gom_cursor_get_column_string (cursor, 3), ==, payload);
 
       g_assert_true (gom_record_get_column (record, 3, &value));
       g_assert_true (G_VALUE_HOLDS (&value, G_TYPE_BYTES));
@@ -6154,6 +6299,7 @@ main (int   argc,
   _g_test_add_func ("/Gom/Sqlite/entity-insert-unsupported-property-transform", test_sqlite_entity_insert_unsupported_property_transform);
   _g_test_add_func ("/Gom/Sqlite/cursor-materialize", test_sqlite_cursor_materialize);
   _g_test_add_func ("/Gom/Sqlite/cursor-materialize-after-close", test_sqlite_cursor_materialize_after_close);
+  _g_test_add_func ("/Gom/Sqlite/cursor-buffered-read-after-close", test_sqlite_cursor_buffered_read_after_close);
   _g_test_add_func ("/Gom/Sqlite/session-identity-map", test_sqlite_session_identity_map);
   _g_test_add_func ("/Gom/Sqlite/session-rekey-identity-map", test_sqlite_session_rekey_identity_map);
   _g_test_add_func ("/Gom/Sqlite/session-find-one", test_sqlite_session_find_one);

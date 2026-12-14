@@ -22,7 +22,6 @@
 
 #include <sqlite3.h>
 
-#include "gom-cursor-private.h"
 #include "gom-entity-private.h"
 #include "gom-query-private.h"
 #include "gom-repository-private.h"
@@ -49,11 +48,6 @@ struct _GomSqliteSessionClass
 {
   GomSessionClass parent_class;
 };
-
-typedef struct
-{
-  GomSqliteSession *session;
-} GomSqliteSessionAttachState;
 
 typedef struct
 {
@@ -95,8 +89,6 @@ static DexFuture *gom_sqlite_session_persist                   (GomSession      
                                                                 GomEntity                  *entity);
 static DexFuture *gom_sqlite_session_flush                     (GomSession                 *session);
 static DexFuture *gom_sqlite_session_flush_next                (GomSqliteSessionFlushState *state);
-static DexFuture *gom_sqlite_session_attach_cursor_cb          (DexFuture                  *completed,
-                                                                gpointer                    user_data);
 static DexFuture *gom_sqlite_session_query                     (GomSession                 *session,
                                                                 GomQuery                   *query);
 static DexFuture *gom_sqlite_session_mutate                    (GomSession                 *session,
@@ -119,13 +111,6 @@ gom_sqlite_session_release_write_permit (GomSqliteSession *self)
       dex_limiter_release (self->write_limiter);
       dex_clear (&self->write_limiter);
     }
-}
-
-static void
-gom_sqlite_session_attach_state_free (GomSqliteSessionAttachState *state)
-{
-  g_clear_object (&state->session);
-  g_free (state);
 }
 
 static void
@@ -743,37 +728,11 @@ gom_sqlite_session_flush_complete_cb (DexFuture *completed,
 }
 
 static DexFuture *
-gom_sqlite_session_attach_cursor_cb (DexFuture *completed,
-                                     gpointer   user_data)
-{
-  GomSqliteSessionAttachState *state = user_data;
-  const GValue *value;
-  GomCursor *cursor;
-  g_autoptr(GomRepository) repository = NULL;
-
-  g_assert (DEX_IS_FUTURE (completed));
-  g_assert (state != NULL);
-  g_assert (GOM_IS_SQLITE_SESSION (state->session));
-
-  value = dex_future_get_value (completed, NULL);
-  g_assert (value != NULL);
-  g_assert (G_VALUE_HOLDS (value, GOM_TYPE_CURSOR));
-
-  cursor = g_value_get_object (value);
-  repository = gom_session_dup_repository (GOM_SESSION (state->session));
-  _gom_cursor_set_repository (cursor, repository);
-  _gom_cursor_set_session (cursor, GOM_SESSION (state->session));
-
-  return dex_future_new_take_object (g_object_ref (cursor));
-}
-
-static DexFuture *
 gom_sqlite_session_query (GomSession *session,
                           GomQuery   *query)
 {
   GomSqliteSession *self = GOM_SQLITE_SESSION (session);
-  GomSqliteSessionAttachState *state;
-  GomRepository *repository;
+  GomCursorFlags flags;
 
   g_assert (GOM_IS_SQLITE_SESSION (self));
 
@@ -782,20 +741,14 @@ gom_sqlite_session_query (GomSession *session,
                   "session=%" G_GINT64_FORMAT " backend=sqlite",
                   self->parent_instance.id);
 
-  repository = self->parent_instance.repository;
-  state = g_new0 (GomSqliteSessionAttachState, 1);
-  state->session = g_object_ref (self);
+  flags = _gom_query_get_with_count (query) ? GOM_CURSOR_FLAGS_COUNT_ROWS : GOM_CURSOR_FLAGS_NONE;
 
-  return dex_future_then (gom_sqlite_driver_query_on_lease (self->lease_state,
-                                                            repository,
-                                                            query,
-                                                            _gom_query_get_with_count (query)
-                                                              ? GOM_CURSOR_FLAGS_COUNT_ROWS
-                                                              : GOM_CURSOR_FLAGS_NONE,
-                                                            TRUE),
-                          gom_sqlite_session_attach_cursor_cb,
-                          state,
-                          (GDestroyNotify)gom_sqlite_session_attach_state_free);
+  /* Return the lease promise directly so discard cancels the worker's read. */
+  return gom_sqlite_driver_query_on_lease (self->lease_state,
+                                           self->parent_instance.repository,
+                                           query,
+                                           flags,
+                                           session);
 }
 
 static DexFuture *

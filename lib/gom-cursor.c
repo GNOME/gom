@@ -38,6 +38,7 @@ gom_cursor_finalize (GObject *object)
   GomCursor *self = (GomCursor *)object;
 
   g_clear_object (&self->repository);
+  g_mutex_clear (&self->repository_mutex);
   g_clear_object (&self->session);
   g_clear_pointer (&self->discriminator_cache, g_hash_table_unref);
   gom_trace_counter_add (GOM_TRACE_COUNTER_CURSORS, -1);
@@ -76,6 +77,15 @@ gom_cursor_exhaust_fiber (gpointer user_data)
 }
 
 static DexFuture *
+gom_cursor_next_for_exhaust (GomCursor *self)
+{
+  if (GOM_CURSOR_GET_CLASS (self)->next_for_exhaust != NULL)
+    return GOM_CURSOR_GET_CLASS (self)->next_for_exhaust (self);
+
+  return gom_cursor_next (self);
+}
+
+static DexFuture *
 gom_cursor_exhaust_to_list_fiber (gpointer user_data)
 {
   GomCursor *self = user_data;
@@ -100,7 +110,7 @@ gom_cursor_exhaust_to_list_fiber (gpointer user_data)
       g_autoptr(GomEntity) entity = NULL;
       gboolean has_row;
 
-      has_row = dex_await_boolean (gom_cursor_next (self), &error);
+      has_row = dex_await_boolean (gom_cursor_next_for_exhaust (self), &error);
 
       if (error != NULL)
         {
@@ -113,16 +123,12 @@ gom_cursor_exhaust_to_list_fiber (gpointer user_data)
 
       if (!(entity = gom_cursor_materialize (self, &error)))
         {
-          dex_await (gom_cursor_close (self), NULL);
-          return dex_future_new_for_error (g_steal_pointer (&error));
-        }
+          if (error == NULL)
+            g_set_error_literal (&error,
+                                 G_IO_ERROR,
+                                 G_IO_ERROR_FAILED,
+                                 "Failed to materialize cursor row");
 
-      if (entity == NULL)
-        {
-          g_set_error_literal (&error,
-                               G_IO_ERROR,
-                               G_IO_ERROR_FAILED,
-                               "Failed to materialize cursor row");
           dex_await (gom_cursor_close (self), NULL);
           return dex_future_new_for_error (g_steal_pointer (&error));
         }
@@ -152,7 +158,7 @@ gom_cursor_exhaust_to_records_fiber (gpointer user_data)
       g_autoptr(GomRecord) record = NULL;
       gboolean has_row;
 
-      has_row = dex_await_boolean (gom_cursor_next (self), &error);
+      has_row = dex_await_boolean (gom_cursor_next_for_exhaust (self), &error);
 
       if (error != NULL)
         {
@@ -165,16 +171,12 @@ gom_cursor_exhaust_to_records_fiber (gpointer user_data)
 
       if (!(record = gom_cursor_snapshot (self, &error)))
         {
-          dex_await (gom_cursor_close (self), NULL);
-          return dex_future_new_for_error (g_steal_pointer (&error));
-        }
+          if (error == NULL)
+            g_set_error_literal (&error,
+                                 G_IO_ERROR,
+                                 G_IO_ERROR_FAILED,
+                                 "Failed to snapshot cursor row");
 
-      if (record == NULL)
-        {
-          g_set_error_literal (&error,
-                               G_IO_ERROR,
-                               G_IO_ERROR_FAILED,
-                               "Failed to snapshot cursor row");
           dex_await (gom_cursor_close (self), NULL);
           return dex_future_new_for_error (g_steal_pointer (&error));
         }
@@ -242,6 +244,16 @@ gom_cursor_real_get_capabilities (GomCursor *self)
   return GOM_CURSOR_CAPABILITIES_NONE;
 }
 
+static gboolean
+gom_cursor_real_dup_column_string (GomCursor  *self,
+                                   guint       column,
+                                   char      **value)
+{
+  *value = g_strdup (gom_cursor_get_column_string (self, column));
+
+  return TRUE;
+}
+
 static void
 gom_cursor_class_init (GomCursorClass *klass)
 {
@@ -249,6 +261,7 @@ gom_cursor_class_init (GomCursorClass *klass)
 
   object_class->finalize = gom_cursor_finalize;
 
+  klass->dup_column_string = gom_cursor_real_dup_column_string;
   klass->exhaust = gom_cursor_real_exhaust;
   klass->get_capabilities = gom_cursor_real_get_capabilities;
 }
@@ -256,6 +269,7 @@ gom_cursor_class_init (GomCursorClass *klass)
 static void
 gom_cursor_init (GomCursor *self)
 {
+  g_mutex_init (&self->repository_mutex);
   self->discriminator_column = -1;
 
   gom_trace_counter_add (GOM_TRACE_COUNTER_CURSORS, 1);
@@ -265,16 +279,25 @@ void
 _gom_cursor_set_repository (GomCursor     *self,
                             GomRepository *repository)
 {
-  g_return_if_fail (GOM_IS_CURSOR (self));
-  g_return_if_fail (GOM_IS_REPOSITORY (repository));
+  g_autoptr(GomRepository) previous = NULL;
 
+  g_return_if_fail (GOM_IS_CURSOR (self));
+  g_return_if_fail (repository == NULL || GOM_IS_REPOSITORY (repository));
+
+  g_mutex_lock (&self->repository_mutex);
+  previous = g_steal_pointer (&self->repository);
   g_set_object (&self->repository, repository);
+  g_mutex_unlock (&self->repository_mutex);
 }
 
 GomRepository *
 _gom_cursor_dup_repository (GomCursor *self)
 {
+  g_autoptr(GMutexLocker) locker = NULL;
+
   g_return_val_if_fail (GOM_IS_CURSOR (self), NULL);
+
+  locker = g_mutex_locker_new (&self->repository_mutex);
 
   return self->repository ? g_object_ref (self->repository) : NULL;
 }
@@ -1217,9 +1240,9 @@ gom_cursor_materialize (GomCursor  *self,
   g_autofree const char **property_names = NULL;
   g_autofree GValue *property_values = NULL;
   g_autoptr(GomEntity) entity = NULL;
+  g_autoptr(GomRepository) repository = NULL;
   g_autoptr(GomSession) session = NULL;
   const GomEntitySpec *entity_spec;
-  GomRepository *repository;
   GomRegistry *registry;
   GomEntityClass *entity_class;
   guint n_columns;
@@ -1242,8 +1265,9 @@ gom_cursor_materialize (GomCursor  *self,
   if (n_columns == 0)
     return NULL;
 
-  repository = self->repository;
-  g_assert (GOM_IS_REPOSITORY (repository));
+  if (!(repository = _gom_cursor_dup_repository (self)))
+    return NULL;
+
   registry = _gom_repository_get_registry (repository);
   session = _gom_cursor_dup_session (self);
 
@@ -1289,9 +1313,21 @@ gom_cursor_materialize (GomCursor  *self,
 
   if (self->discriminator_field != NULL && self->discriminator_column >= 0)
     {
-      const char *discriminator_value;
+      g_autofree char *discriminator_value = NULL;
 
-      if ((discriminator_value = gom_cursor_get_column_string (self, self->discriminator_column)))
+      if (!GOM_CURSOR_GET_CLASS (self)->dup_column_string (self,
+                                                           self->discriminator_column,
+                                                           &discriminator_value))
+        {
+          g_set_error (error,
+                       G_IO_ERROR,
+                       G_IO_ERROR_FAILED,
+                       "Failed to read cursor discriminator `%s`",
+                       self->discriminator_field);
+          return NULL;
+        }
+
+      if (discriminator_value != NULL)
         {
           const char *klass_value;
 
@@ -1369,6 +1405,9 @@ gom_cursor_materialize (GomCursor  *self,
       n_properties++;
     }
 
+  if (gom_cursor_get_n_columns (self) == 0)
+    goto cleanup;
+
   if (entity_class->materialize == NULL)
     {
       g_set_error_literal (error,
@@ -1414,8 +1453,7 @@ gom_cursor_materialize (GomCursor  *self,
                                         n_properties,
                                         FALSE);
 
-      if (repository != NULL)
-        gom_entity_set_repository (entity, repository);
+      gom_entity_set_repository (entity, repository);
 
       if (session != NULL)
         {

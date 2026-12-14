@@ -29,10 +29,11 @@
 
 typedef struct
 {
-  DexThreadFunc   thread_func;
-  gpointer        user_data;
-  GDestroyNotify  user_data_destroy;
-  DexPromise     *promise;
+  DexThreadFunc      thread_func;
+  GomSqliteReadFunc  read_func;
+  gpointer           user_data;
+  GDestroyNotify     user_data_destroy;
+  DexPromise        *promise;
 } GomSqliteLeaseInvokeMessage;
 
 #define GOM_SQLITE_LEASE_STOP_MESSAGE ((gpointer) GINT_TO_POINTER (1))
@@ -88,17 +89,22 @@ gom_sqlite_lease_invoke_message_complete (GomSqliteLeaseInvokeMessage *message)
   g_assert (message != NULL);
   g_assert (DEX_IS_PROMISE (message->promise));
 
-  if (message->thread_func == NULL)
+  if (message->read_func != NULL)
     {
-      g_set_error_literal (&error,
-                           G_IO_ERROR,
-                           G_IO_ERROR_FAILED,
-                           "SQLite lease invoke callback is NULL");
-      dex_promise_reject (message->promise, g_steal_pointer (&error));
-      return;
-    }
+      GCancellable *cancellable = dex_promise_get_cancellable (message->promise);
 
-  if (!(future = message->thread_func (message->user_data)))
+      if (g_cancellable_set_error_if_cancelled (cancellable, &error))
+        {
+          dex_promise_reject (message->promise, g_steal_pointer (&error));
+          return;
+        }
+
+      future = message->read_func (message->user_data, cancellable);
+    }
+  else
+    future = message->thread_func (message->user_data);
+
+  if (future == NULL)
     {
       if (message->user_data_destroy != NULL)
         {
@@ -382,12 +388,13 @@ gom_sqlite_lease_worker_thread (gpointer user_data)
   return NULL;
 }
 
-DexFuture *
-gom_sqlite_lease_state_invoke (GomSqliteLeaseState *state,
-                               const char          *thread_name,
-                               DexThreadFunc        thread_func,
-                               gpointer             user_data,
-                               GDestroyNotify       user_data_destroy)
+static DexFuture *
+gom_sqlite_lease_state_invoke_internal (GomSqliteLeaseState *state,
+                                        const char          *thread_name,
+                                        DexThreadFunc        thread_func,
+                                        GomSqliteReadFunc    read_func,
+                                        gpointer             user_data,
+                                        GDestroyNotify       user_data_destroy)
 {
   GomSqliteLeaseInvokeMessage *message;
   DexPromise *promise;
@@ -396,7 +403,7 @@ gom_sqlite_lease_state_invoke (GomSqliteLeaseState *state,
 
   g_return_val_if_fail (state != NULL, NULL);
 
-  promise = dex_promise_new ();
+  promise = read_func ? dex_promise_new_cancellable () : dex_promise_new ();
 
   g_mutex_lock (&state->mutex);
 
@@ -407,6 +414,8 @@ gom_sqlite_lease_state_invoke (GomSqliteLeaseState *state,
                            G_IO_ERROR,
                            G_IO_ERROR_CLOSED,
                            "SQLite lease has been closed");
+      if (user_data_destroy != NULL)
+        user_data_destroy (user_data);
       dex_promise_reject (promise, g_steal_pointer (&error));
       return DEX_FUTURE (promise);
     }
@@ -414,12 +423,15 @@ gom_sqlite_lease_state_invoke (GomSqliteLeaseState *state,
   if (!gom_sqlite_lease_state_ensure_worker_locked (state, thread_name, &error))
     {
       g_mutex_unlock (&state->mutex);
+      if (user_data_destroy != NULL)
+        user_data_destroy (user_data);
       dex_promise_reject (promise, g_steal_pointer (&error));
       return DEX_FUTURE (promise);
     }
 
   message = g_new0 (GomSqliteLeaseInvokeMessage, 1);
   message->thread_func = thread_func;
+  message->read_func = read_func;
   message->user_data = user_data;
   message->user_data_destroy = user_data_destroy;
   message->promise = dex_ref (promise);
@@ -429,6 +441,40 @@ gom_sqlite_lease_state_invoke (GomSqliteLeaseState *state,
 
   future = DEX_FUTURE (promise);
   return future;
+}
+
+DexFuture *
+gom_sqlite_lease_state_invoke (GomSqliteLeaseState *state,
+                               const char          *thread_name,
+                               DexThreadFunc        thread_func,
+                               gpointer             user_data,
+                               GDestroyNotify       user_data_destroy)
+{
+  g_return_val_if_fail (thread_func != NULL, NULL);
+
+  return gom_sqlite_lease_state_invoke_internal (state,
+                                                 thread_name,
+                                                 thread_func,
+                                                 NULL,
+                                                 user_data,
+                                                 user_data_destroy);
+}
+
+DexFuture *
+gom_sqlite_lease_state_invoke_read (GomSqliteLeaseState *state,
+                                    const char          *thread_name,
+                                    GomSqliteReadFunc    read_func,
+                                    gpointer             user_data,
+                                    GDestroyNotify       user_data_destroy)
+{
+  g_return_val_if_fail (read_func != NULL, NULL);
+
+  return gom_sqlite_lease_state_invoke_internal (state,
+                                                 thread_name,
+                                                 NULL,
+                                                 read_func,
+                                                 user_data,
+                                                 user_data_destroy);
 }
 
 DexFuture *

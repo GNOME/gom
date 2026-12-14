@@ -144,23 +144,43 @@ gom_repository_exhaust_cursor_to_list_cb (DexFuture *completed,
   return gom_cursor_exhaust_to_list (cursor);
 }
 
-static DexFuture *
-gom_repository_count_cb (DexFuture *completed,
-                         gpointer   user_data)
+typedef struct
 {
-  const GValue *value;
-  GomCursor *cursor;
+  GomRepository *repository;
+  GomQuery      *query;
+} GomRepositoryCount;
+
+static void
+gom_repository_count_free (gpointer data)
+{
+  GomRepositoryCount *state = data;
+
+  g_object_unref (state->repository);
+  g_object_unref (state->query);
+  g_free (state);
+}
+
+static DexFuture *
+gom_repository_count_query (gpointer data)
+{
+  GomRepositoryCount *state = data;
+
+  return gom_repository_query (state->repository, state->query);
+}
+
+static DexFuture *
+gom_repository_count_fiber (gpointer data)
+{
+  DexFuture *query = data;
+  g_autoptr(GomCursor) cursor = NULL;
+  g_autoptr(GError) error = NULL;
   gint64 count;
 
-  g_assert (DEX_IS_FUTURE (completed));
-  g_assert (user_data == NULL);
+  cursor = dex_await_object (dex_ref (query), &error);
+  if (error != NULL)
+    return dex_future_new_for_error (g_steal_pointer (&error));
 
-  if (!(value = dex_future_get_value (completed, NULL)))
-    return dex_future_new_reject (G_IO_ERROR,
-                                  G_IO_ERROR_FAILED,
-                                  "Failed to execute count query");
-
-  if (!(cursor = g_value_get_object (value)))
+  if (cursor == NULL)
     return dex_future_new_reject (G_IO_ERROR,
                                   G_IO_ERROR_FAILED,
                                   "Count query returned no cursor");
@@ -971,28 +991,38 @@ DexFuture *
 gom_repository_count (GomRepository *self,
                       GomQuery      *query)
 {
-  g_autoptr(GomQuery) counted_query = NULL;
+  g_autoptr(DexScheduler) scheduler = NULL;
+  GomRepositoryCount *state;
+  DexFuture *deferred;
 
   dex_return_error_if_fail (GOM_IS_REPOSITORY (self));
   dex_return_error_if_fail (GOM_IS_QUERY (query));
 
-  counted_query = _gom_query_new (_gom_query_get_target_entity_type (query),
-                                  _gom_query_get_target_relation (query),
-                                  _gom_query_get_projections (query),
-                                  _gom_query_get_filter (query),
-                                  _gom_query_get_groupings (query),
-                                  _gom_query_get_group_filter (query),
-                                  _gom_query_get_orderings (query),
-                                  _gom_query_has_offset (query) ? _gom_query_get_offset (query) : 0,
-                                  _gom_query_has_limit (query) ? _gom_query_get_limit (query) : 0,
-                                  _gom_query_has_offset (query),
-                                  _gom_query_has_limit (query),
-                                  TRUE);
+  state = g_new (GomRepositoryCount, 1);
+  state->repository = g_object_ref (self);
+  state->query = _gom_query_new (_gom_query_get_target_entity_type (query),
+                                 _gom_query_get_target_relation (query),
+                                 _gom_query_get_projections (query),
+                                 _gom_query_get_filter (query),
+                                 _gom_query_get_groupings (query),
+                                 _gom_query_get_group_filter (query),
+                                 _gom_query_get_orderings (query),
+                                 _gom_query_has_offset (query) ? _gom_query_get_offset (query) : 0,
+                                 _gom_query_has_limit (query) ? _gom_query_get_limit (query) : 0,
+                                 _gom_query_has_offset (query),
+                                 _gom_query_has_limit (query),
+                                 TRUE);
 
-  return dex_future_then (gom_repository_query (self, counted_query),
-                          gom_repository_count_cb,
-                          NULL,
-                          NULL);
+  scheduler = dex_scheduler_ref_thread_default ();
+  deferred = dex_deferred_new (scheduler,
+                               gom_repository_count_query,
+                               state,
+                               gom_repository_count_free);
+  return dex_scheduler_spawn (scheduler,
+                              0,
+                              gom_repository_count_fiber,
+                              g_steal_pointer (&deferred),
+                              dex_unref);
 }
 
 /**

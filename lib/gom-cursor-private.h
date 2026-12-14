@@ -31,6 +31,7 @@ struct _GomCursor
 {
   GObject        parent_instance;
   GType          entity_type;
+  GMutex         repository_mutex;
   GomRepository *repository;
   const char    *discriminator_field;
   gint           discriminator_column;
@@ -43,24 +44,28 @@ struct _GomCursorClass
 {
   GObjectClass parent_class;
 
-  guint                  (*get_n_columns)     (GomCursor *self);
-  const char            *(*get_column_name)   (GomCursor *self,
-                                               guint      column);
-  gboolean               (*get_column_value)  (GomCursor *self,
-                                               guint      column,
-                                               GValue    *value);
-  const char            *(*get_column_string) (GomCursor *self,
-                                               guint      column);
-  DexFuture             *(*next)              (GomCursor *self);
-  DexFuture             *(*close)             (GomCursor *self);
-  DexFuture             *(*exhaust)           (GomCursor *self);
-  DexFuture             *(*rewind)            (GomCursor *self);
-  DexFuture             *(*move_absolute)     (GomCursor *self,
-                                               guint64    position);
-  DexFuture             *(*move_relative)     (GomCursor *self,
-                                               gint64     offset);
-  GomCursorCapabilities  (*get_capabilities)  (GomCursor *self);
-  guint64                (*get_count)         (GomCursor *self);
+  guint                  (*get_n_columns)     (GomCursor  *self);
+  const char            *(*get_column_name)   (GomCursor  *self,
+                                               guint       column);
+  gboolean               (*get_column_value)  (GomCursor  *self,
+                                               guint       column,
+                                               GValue     *value);
+  const char            *(*get_column_string) (GomCursor  *self,
+                                               guint       column);
+  gboolean               (*dup_column_string) (GomCursor  *self,
+                                               guint       column,
+                                               char      **value);
+  DexFuture             *(*next)              (GomCursor  *self);
+  DexFuture             *(*next_for_exhaust)  (GomCursor  *self);
+  DexFuture             *(*close)             (GomCursor  *self);
+  DexFuture             *(*exhaust)           (GomCursor  *self);
+  DexFuture             *(*rewind)            (GomCursor  *self);
+  DexFuture             *(*move_absolute)     (GomCursor  *self,
+                                               guint64     position);
+  DexFuture             *(*move_relative)     (GomCursor  *self,
+                                               gint64      offset);
+  GomCursorCapabilities  (*get_capabilities)  (GomCursor  *self);
+  guint64                (*get_count)         (GomCursor  *self);
 };
 
 void           _gom_cursor_set_repository     (GomCursor     *self,

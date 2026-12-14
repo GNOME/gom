@@ -26,6 +26,9 @@
 
 G_BEGIN_DECLS
 
+typedef DexFuture *(*GomSqliteReadFunc) (gpointer      user_data,
+                                         GCancellable *cancellable);
+
 #define GOM_TYPE_SQLITE_LEASE (gom_sqlite_lease_get_type())
 
 G_DECLARE_FINAL_TYPE (GomSqliteLease, gom_sqlite_lease, GOM, SQLITE_LEASE, GObject)
@@ -40,6 +43,11 @@ GomSqliteConnection *gom_sqlite_lease_state_get_connection (GomSqliteLeaseState 
 DexFuture           *gom_sqlite_lease_state_invoke         (GomSqliteLeaseState *state,
                                                             const char          *thread_name,
                                                             DexThreadFunc        thread_func,
+                                                            gpointer             user_data,
+                                                            GDestroyNotify       user_data_destroy);
+DexFuture           *gom_sqlite_lease_state_invoke_read    (GomSqliteLeaseState *state,
+                                                            const char          *thread_name,
+                                                            GomSqliteReadFunc    read_func,
                                                             gpointer             user_data,
                                                             GDestroyNotify       user_data_destroy);
 DexFuture           *gom_sqlite_lease_invoke               (GomSqliteLease      *self,
