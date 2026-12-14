@@ -104,6 +104,13 @@ GOM_AVAILABLE_IN_ALL
 void                 gom_entity_class_set_version_added            (GomEntityClass             *klass,
                                                                     guint                       version);
 GOM_AVAILABLE_IN_ALL
+void                 gom_entity_class_add_index                    (GomEntityClass             *klass,
+                                                                    const char                 *name,
+                                                                    const char * const         *fields,
+                                                                    gboolean                    unique,
+                                                                    guint                       version_added,
+                                                                    guint                       version_removed);
+GOM_AVAILABLE_IN_ALL
 guint                gom_entity_class_get_version_removed          (GomEntityClass             *klass);
 GOM_AVAILABLE_IN_ALL
 void                 gom_entity_class_set_version_removed          (GomEntityClass             *klass,

@@ -1002,6 +1002,30 @@ _gom_registry_add_entity_type (GomRegistry *registry,
                                  version_added,
                                  version_removed);
 
+  if (schema_primary)
+    {
+      g_autoptr(GHashTable) seen_indexes = g_hash_table_new (g_str_hash, g_str_equal);
+
+      for (GomEntityClassInfo *iter = info; iter != NULL; iter = iter->parent_info)
+        for (GomEntityIndexInfo *index = iter->indexes; index != NULL; index = index->next)
+          {
+            g_autoptr(GomIndexSpec) spec = NULL;
+
+            if (!g_hash_table_add (seen_indexes, index->name))
+              continue;
+
+            spec = _gom_index_spec_new (index->name,
+                                        index->fields,
+                                        index->version_added,
+                                        index->version_removed,
+                                        index->unique,
+                                        GOM_SEARCH_NONE);
+            _gom_entity_spec_add_index (entity, spec);
+            _gom_registry_consider_version (registry, index->version_added);
+            _gom_registry_consider_version (registry, index->version_removed);
+          }
+    }
+
   seen_properties = g_hash_table_new (g_str_hash, g_str_equal);
   seen_relationships = g_hash_table_new (g_str_hash, g_str_equal);
 

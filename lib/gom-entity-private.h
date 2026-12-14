@@ -67,6 +67,16 @@ typedef struct _GomEntityRelationshipInfo
   guint                               ordered : 1;
 } GomEntityRelationshipInfo;
 
+typedef struct _GomEntityIndexInfo
+{
+  struct _GomEntityIndexInfo  *next;
+  char                        *name;
+  char                       **fields;
+  guint                        version_added;
+  guint                        version_removed;
+  gboolean                     unique;
+} GomEntityIndexInfo;
+
 typedef struct _GomEntityClassInfo
 {
   GomEntityClass              *klass;
@@ -74,6 +84,7 @@ typedef struct _GomEntityClassInfo
   const char                  *table;
   char                       **identity_fields;
   GomEntityPropertyInfo       *properties;
+  GomEntityIndexInfo          *indexes;
   GomEntityRelationshipInfo   *relationships;
   GomEntitySchemaRole          schema_role;
   guint                        version_added;

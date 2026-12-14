@@ -3847,3 +3847,45 @@ gom_entity_load_related_model (GomEntity  *self,
                               task,
                               gom_relationship_load_task_free);
 }
+
+/**
+ * gom_entity_class_add_index:
+ * @klass: an entity class
+ * @name: index name, unique within the entity
+ * @fields: (array zero-terminated=1): mapped storage field names
+ * @unique: whether the index enforces uniqueness
+ * @version_added: first schema version containing the index
+ * @version_removed: first version without the index, or zero
+ *
+ * Declares an ordinary index independently of property and search metadata.
+ */
+void
+gom_entity_class_add_index (GomEntityClass     *klass,
+                            const char         *name,
+                            const char * const *fields,
+                            gboolean            unique,
+                            guint               version_added,
+                            guint               version_removed)
+{
+  GomEntityClassInfo *info;
+  GomEntityIndexInfo *index;
+
+  g_return_if_fail (GOM_IS_ENTITY_CLASS (klass));
+  g_return_if_fail (name != NULL && *name != 0);
+  g_return_if_fail (fields != NULL && fields[0] != NULL);
+  g_return_if_fail (version_added > 0);
+  g_return_if_fail (version_removed == 0 || version_removed > version_added);
+
+  info = _gom_entity_class_get_info (klass, TRUE);
+  for (index = info->indexes; index != NULL; index = index->next)
+    g_return_if_fail (g_strcmp0 (index->name, name) != 0);
+
+  index = g_new0 (GomEntityIndexInfo, 1);
+  index->name = g_strdup (name);
+  index->fields = g_strdupv ((char **)fields);
+  index->unique = !!unique;
+  index->version_added = version_added;
+  index->version_removed = version_removed;
+  index->next = info->indexes;
+  info->indexes = index;
+}
