@@ -16,6 +16,7 @@ sqlite3mc_include = include_directories(
 )
 
 sqlite3mc_system_include = include_directories(
+  '.',
   'src',
   'src/aegis/include',
   'src/argon2/include',
@@ -52,7 +53,7 @@ if libm_dep.found()
 endif
 
 sqlite3mc_lib = static_library('sqlite3mc',
-  files('src/sqlite3mc.c'),
+  files('gom-sqlite3mc.c'),
   include_directories: sqlite3mc_include,
   c_args: sqlite3mc_c_args,
   dependencies: sqlite3mc_deps,
