@@ -282,6 +282,7 @@ gom_sqlite_pool_acquire_permit_cb (DexFuture *completed,
   GomSqlitePool *self = user_data;
   g_autoptr(GError) error = NULL;
   g_autoptr(GomSqliteConnection) connection = NULL;
+  DexFuture *opened;
   GomSqliteLease *lease;
   const GValue *value;
 
@@ -323,16 +324,20 @@ gom_sqlite_pool_acquire_permit_cb (DexFuture *completed,
   self->opening_connections++;
   g_mutex_unlock (&self->mutex);
 
-  return dex_future_finally (gom_sqlite_connection_new (self->uri,
-                                                        self->encryption_key,
-                                                        self->synchronous_pragma,
-                                                        self->foreign_keys_set,
-                                                        self->foreign_keys,
-                                                        self->thread_pool,
-                                                        self->open_limiter),
-                             gom_sqlite_pool_open_complete_cb,
-                             g_object_ref (self),
-                             g_object_unref);
+  opened = dex_future_finally (gom_sqlite_connection_new (self->uri,
+                                                          self->encryption_key,
+                                                          self->synchronous_pragma,
+                                                          self->foreign_keys_set,
+                                                          self->foreign_keys,
+                                                          self->thread_pool,
+                                                          self->open_limiter),
+                               gom_sqlite_pool_open_complete_cb,
+                               g_object_ref (self),
+                               g_object_unref);
+
+  /* Opening owns the permit until completion, even if acquisition is discarded. */
+  dex_future_disown (dex_ref (opened));
+  return opened;
 }
 
 DexFuture *
