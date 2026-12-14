@@ -3000,6 +3000,22 @@ gom_sqlite_driver_expression_requires_fts (GomExpression *expression,
                                                         entity);
     }
 
+  if (GOM_IS_IN_EXPRESSION (expression))
+    {
+      GomInExpression *in = GOM_IN_EXPRESSION (expression);
+      GPtrArray *values = _gom_in_expression_get_values (in);
+
+      if (values->len == 0)
+        return FALSE;
+
+      if (gom_sqlite_driver_expression_requires_fts (_gom_in_expression_get_target (in), entity))
+        return TRUE;
+
+      for (guint i = 0; i < values->len; i++)
+        if (gom_sqlite_driver_expression_requires_fts (g_ptr_array_index (values, i), entity))
+          return TRUE;
+    }
+
   if (GOM_IS_FUNCTION_EXPRESSION (expression))
     {
       GPtrArray *arguments = _gom_function_expression_get_arguments (GOM_FUNCTION_EXPRESSION (expression));
@@ -3035,6 +3051,22 @@ gom_sqlite_driver_expression_contains_search (GomExpression *expression)
         return TRUE;
 
       return gom_sqlite_driver_expression_contains_search (_gom_binary_expression_get_right (GOM_BINARY_EXPRESSION (expression)));
+    }
+
+  if (GOM_IS_IN_EXPRESSION (expression))
+    {
+      GomInExpression *in = GOM_IN_EXPRESSION (expression);
+      GPtrArray *values = _gom_in_expression_get_values (in);
+
+      if (values->len == 0)
+        return FALSE;
+
+      if (gom_sqlite_driver_expression_contains_search (_gom_in_expression_get_target (in)))
+        return TRUE;
+
+      for (guint i = 0; i < values->len; i++)
+        if (gom_sqlite_driver_expression_contains_search (g_ptr_array_index (values, i)))
+          return TRUE;
     }
 
   if (GOM_IS_FUNCTION_EXPRESSION (expression))
@@ -3303,6 +3335,45 @@ gom_sqlite_driver_append_expression_with_context (GomExpression                 
         }
 
       gom_sqlite_driver_append_field (sql, prefix, resolved_field);
+      return TRUE;
+    }
+
+  if (GOM_IS_IN_EXPRESSION (expression))
+    {
+      GomInExpression *in = GOM_IN_EXPRESSION (expression);
+      GPtrArray *values = _gom_in_expression_get_values (in);
+
+      if (values->len == 0)
+        {
+          g_string_append (sql, "FALSE");
+          return TRUE;
+        }
+
+      g_string_append_c (sql, '(');
+      if (!gom_sqlite_driver_append_expression_with_context (_gom_in_expression_get_target (in),
+                                                             sql,
+                                                             bindings,
+                                                             error,
+                                                             context))
+        return FALSE;
+
+      g_string_append (sql, " IN (");
+
+      for (guint i = 0; i < values->len; i++)
+        {
+          if (i > 0)
+            g_string_append (sql, ", ");
+
+          if (!gom_sqlite_driver_append_expression_with_context (g_ptr_array_index (values, i),
+                                                                 sql,
+                                                                 bindings,
+                                                                 error,
+                                                                 context))
+            return FALSE;
+        }
+
+      g_string_append (sql, "))");
+
       return TRUE;
     }
 

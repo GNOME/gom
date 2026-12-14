@@ -35,6 +35,8 @@ const GValue      *_gom_literal_expression_peek_value         (GomLiteralExpress
 const char        *_gom_field_expression_get_field            (GomFieldExpression          *self);
 const char        *_gom_function_expression_get_name          (GomFunctionExpression       *self);
 GPtrArray         *_gom_function_expression_get_arguments     (GomFunctionExpression       *self);
+GomExpression     *_gom_in_expression_get_target              (GomInExpression             *self);
+GPtrArray         *_gom_in_expression_get_values              (GomInExpression             *self);
 GomExpression     *_gom_search_expression_get_target          (GomSearchExpression         *self);
 GomExpression     *_gom_search_expression_get_query           (GomSearchExpression         *self);
 GomSearchMode      _gom_search_expression_get_mode            (GomSearchExpression         *self);

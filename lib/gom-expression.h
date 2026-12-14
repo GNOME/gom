@@ -32,6 +32,7 @@ G_BEGIN_DECLS
 #define GOM_TYPE_FUNCTION_EXPRESSION (gom_function_expression_get_type())
 #define GOM_TYPE_UNARY_EXPRESSION (gom_unary_expression_get_type())
 #define GOM_TYPE_BINARY_EXPRESSION (gom_binary_expression_get_type())
+#define GOM_TYPE_IN_EXPRESSION (gom_in_expression_get_type())
 #define GOM_TYPE_SEARCH_EXPRESSION (gom_search_expression_get_type())
 #define GOM_TYPE_VECTOR_DISTANCE_EXPRESSION (gom_vector_distance_expression_get_type())
 
@@ -47,6 +48,8 @@ GOM_AVAILABLE_IN_ALL
 GOM_DECLARE_INTERNAL_TYPE (GomUnaryExpression, gom_unary_expression, GOM, UNARY_EXPRESSION, GomExpression)
 GOM_AVAILABLE_IN_ALL
 GOM_DECLARE_INTERNAL_TYPE (GomBinaryExpression, gom_binary_expression, GOM, BINARY_EXPRESSION, GomExpression)
+GOM_AVAILABLE_IN_ALL
+GOM_DECLARE_INTERNAL_TYPE (GomInExpression, gom_in_expression, GOM, IN_EXPRESSION, GomExpression)
 GOM_AVAILABLE_IN_ALL
 GOM_DECLARE_INTERNAL_TYPE (GomSearchExpression, gom_search_expression, GOM, SEARCH_EXPRESSION, GomExpression)
 GOM_AVAILABLE_IN_ALL
@@ -146,6 +149,10 @@ GOM_AVAILABLE_IN_ALL
 GomExpression *gom_search_expression_get_query         (GomSearchExpression  *self);
 GOM_AVAILABLE_IN_ALL
 GomSearchMode  gom_search_expression_get_mode          (GomSearchExpression  *self);
+GOM_AVAILABLE_IN_ALL
+GomExpression *gom_in_expression_new                   (GomExpression        *target,
+                                                        GomExpression       **values,
+                                                        gsize                 n_values);
 
 #ifndef __GI_SCANNER__
 static inline gboolean

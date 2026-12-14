@@ -100,6 +100,18 @@ struct _GomBinaryExpressionClass
   GomExpressionClass parent_class;
 };
 
+struct _GomInExpression
+{
+  GomExpression  parent_instance;
+  GomExpression *target;
+  GPtrArray     *values;
+};
+
+struct _GomInExpressionClass
+{
+  GomExpressionClass parent_class;
+};
+
 struct _GomSearchExpression
 {
   GomExpression parent_instance;
@@ -141,6 +153,7 @@ G_DEFINE_FINAL_TYPE (GomFieldExpression, gom_field_expression, GOM_TYPE_EXPRESSI
 G_DEFINE_FINAL_TYPE (GomFunctionExpression, gom_function_expression, GOM_TYPE_EXPRESSION)
 G_DEFINE_FINAL_TYPE (GomUnaryExpression, gom_unary_expression, GOM_TYPE_EXPRESSION)
 G_DEFINE_FINAL_TYPE (GomBinaryExpression, gom_binary_expression, GOM_TYPE_EXPRESSION)
+G_DEFINE_FINAL_TYPE (GomInExpression, gom_in_expression, GOM_TYPE_EXPRESSION)
 G_DEFINE_FINAL_TYPE (GomSearchExpression, gom_search_expression, GOM_TYPE_EXPRESSION)
 G_DEFINE_FINAL_TYPE (GomVectorDistanceExpression, gom_vector_distance_expression, GOM_TYPE_EXPRESSION)
 
@@ -1201,4 +1214,95 @@ gom_param_spec_expression (const char  *name,
                            GParamFlags  flags)
 {
   return g_param_spec_object (name, nick, blurb, GOM_TYPE_EXPRESSION, flags);
+}
+
+static void
+gom_in_expression_finalize (GObject *object)
+{
+  GomInExpression *self = GOM_IN_EXPRESSION (object);
+
+  g_clear_object (&self->target);
+  g_clear_pointer (&self->values, g_ptr_array_unref);
+
+  G_OBJECT_CLASS (gom_in_expression_parent_class)->finalize (object);
+}
+
+static gboolean
+gom_in_expression_is_constant (GomExpression *expression)
+{
+  GomInExpression *self = GOM_IN_EXPRESSION (expression);
+
+  if (self->values->len == 0)
+    return TRUE;
+
+  if (!gom_expression_is_constant (self->target))
+    return FALSE;
+
+  for (guint i = 0; i < self->values->len; i++)
+    if (!gom_expression_is_constant (g_ptr_array_index (self->values, i)))
+      return FALSE;
+
+  return TRUE;
+}
+
+static void
+gom_in_expression_class_init (GomInExpressionClass *klass)
+{
+  G_OBJECT_CLASS (klass)->finalize = gom_in_expression_finalize;
+  GOM_EXPRESSION_CLASS (klass)->is_constant = gom_in_expression_is_constant;
+}
+
+static void
+gom_in_expression_init (GomInExpression *self)
+{
+  self->values = g_ptr_array_new_with_free_func (g_object_unref);
+}
+
+/**
+ * gom_in_expression_new:
+ * @target: (transfer full): the expression to compare
+ * @values: (array length=n_values) (transfer none) (nullable): value expressions
+ * @n_values: number of values
+ *
+ * Creates a membership test. The value expressions are referenced by the new
+ * expression. An empty list always evaluates to false, including for NULL.
+ *
+ * Returns: (transfer full): a new expression
+ */
+GomExpression *
+gom_in_expression_new (GomExpression  *target,
+                       GomExpression **values,
+                       gsize           n_values)
+{
+  GomInExpression *self;
+
+  g_return_val_if_fail (GOM_IS_EXPRESSION (target), NULL);
+  g_return_val_if_fail (values != NULL || n_values == 0, NULL);
+
+  for (gsize i = 0; i < n_values; i++)
+    g_return_val_if_fail (GOM_IS_EXPRESSION (values[i]), NULL);
+
+  self = g_object_new (GOM_TYPE_IN_EXPRESSION, NULL);
+  self->target = target;
+
+  for (gsize i = 0; i < n_values; i++)
+    g_ptr_array_add (self->values, g_object_ref (values[i]));
+
+  return GOM_EXPRESSION (self);
+}
+
+GomExpression *
+_gom_in_expression_get_target (GomInExpression *self)
+{
+  g_assert (GOM_IS_IN_EXPRESSION (self));
+
+  return self->target;
+}
+
+GPtrArray *
+_gom_in_expression_get_values (GomInExpression *self)
+{
+  g_assert (GOM_IS_IN_EXPRESSION (self));
+
+  return self->values;
 }

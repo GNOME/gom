@@ -581,6 +581,45 @@ gom_pgsql_append_expression_with_context (GomExpression                    *expr
       return TRUE;
     }
 
+  if (GOM_IS_IN_EXPRESSION (expression))
+    {
+      GomInExpression *in = GOM_IN_EXPRESSION (expression);
+      GPtrArray *values = _gom_in_expression_get_values (in);
+
+      if (values->len == 0)
+        {
+          g_string_append (sql, "FALSE");
+          return TRUE;
+        }
+
+      g_string_append_c (sql, '(');
+      if (!gom_pgsql_append_expression_with_context (_gom_in_expression_get_target (in),
+                                                     sql,
+                                                     bindings,
+                                                     error,
+                                                     context))
+        return FALSE;
+
+      g_string_append (sql, " IN (");
+
+      for (guint i = 0; i < values->len; i++)
+        {
+          if (i > 0)
+            g_string_append (sql, ", ");
+
+          if (!gom_pgsql_append_expression_with_context (g_ptr_array_index (values, i),
+                                                         sql,
+                                                         bindings,
+                                                         error,
+                                                         context))
+            return FALSE;
+        }
+
+      g_string_append (sql, "))");
+
+      return TRUE;
+    }
+
   if (GOM_IS_FUNCTION_EXPRESSION (expression))
     {
       const char *name = _gom_function_expression_get_name (GOM_FUNCTION_EXPRESSION (expression));
